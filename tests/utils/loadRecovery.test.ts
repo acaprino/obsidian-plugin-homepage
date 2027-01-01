@@ -148,6 +148,28 @@ describe('loadLayoutWithRecovery', () => {
     expect(fs.files.get(out.backupPath!)).toBe('second bad copy');
   });
 
+  it('protects the previous backup when the destination cannot be checked', async () => {
+    const fs = fakeFs({ [DATA]: 'broken', [BACKUP]: 'first copy' }, { failExists: true });
+    const out = await loadLayoutWithRecovery(undefined, DATA, fs);
+    expect(fs.files.get(BACKUP)).toBe('first copy');
+    expect((await out.guard.allowWrite()).allowed).toBe(false);
+    fs.flags.failExists = false;
+    const retry = await out.guard.allowWrite();
+    expect(retry.allowed).toBe(true);
+    expect(fs.files.get(retry.backupPath!)).toBe('broken');
+  });
+
+  it('saves the original before dropping a different block with a duplicate id', async () => {
+    const first = { id: 's', type: 'static-text', x: 0, y: 0, w: 1, h: 2, config: { content: 'first' } };
+    const other = { ...first, config: { content: 'other' } };
+    const text = JSON.stringify({ blocks: [first, other], mobileBlocks: [first, { ...other, type: 'future' }] });
+    const fs = fakeFs({ [DATA]: text });
+    const out = await loadLayoutWithRecovery(JSON.parse(text), DATA, fs);
+    expect(out.problem).toEqual({ kind: 'blocks-dropped', count: 2 });
+    expect(fs.files.get(BACKUP)).toBe(text);
+    expect(out.layout.blocks).toEqual([first]);
+  });
+
   it('backs up the original file text, not the migrated value, when blocks are dropped', async () => {
     // A legacy _hideTitle that migration rewrites in place, plus one invalid block.
     const text = JSON.stringify({

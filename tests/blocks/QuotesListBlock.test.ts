@@ -10,12 +10,16 @@ import type { BlockInstance, IHomepagePlugin } from '../../src/types';
 type Handler = (...args: unknown[]) => void;
 
 /** Each test uses its own tag: the module-level tag cache in utils/tags.ts outlives a test. */
-function mountQuotes(config: Record<string, unknown>, files: { path: string; basename: string }[] = []) {
+function mountQuotes(
+  config: Record<string, unknown>,
+  files: { path: string; basename: string }[] = [],
+  read: (file: { path: string }) => Promise<string> = async () => 'A quote',
+) {
   const handlers: Record<string, Handler[]> = {};
   let reads = 0;
   const on = (event: string, h: Handler) => { (handlers[event] ??= []).push(h); return {}; };
   const app = {
-    vault: { on, getMarkdownFiles: () => files, read: async () => { reads++; return 'A quote'; } },
+    vault: { on, getMarkdownFiles: () => files, read: (file: { path: string }) => { reads++; return read(file); } },
     metadataCache: { on, getFileCache: () => ({ tags: [{ tag: config.tag }] }) },
   } as unknown as App;
   const instance: BlockInstance = { id: 'q1', type: 'quotes-list', x: 0, y: 0, w: 2, h: 3, config };
@@ -24,7 +28,7 @@ function mountQuotes(config: Record<string, unknown>, files: { path: string; bas
   block.load();
   const rendered = block.render(el);
   const fire = (event: string, ...args: unknown[]) => { for (const h of handlers[event] ?? []) h(...args); };
-  return { el, rendered, fire, reads: () => reads };
+  return { block, el, rendered, fire, reads: () => reads };
 }
 
 /** A Quotes block that is never rendered, for its settings UI. */
@@ -99,6 +103,44 @@ describe('QuotesListBlock single text quote, Grow to fit (M36)', () => {
 });
 
 describe('QuotesListBlock list mode from a tag (M87, M88)', () => {
+  it('bounds reads and stops the queue on unload, even when Max quotes is unlimited', async () => {
+    const files = Array.from({ length: 2000 }, (_, i) => ({ path: `${i}.md`, basename: String(i) }));
+    const { block, el, rendered, reads } = mountQuotes({ tag: '#many', maxItems: 0 }, files);
+    const started = reads();
+    block.unload();
+    await rendered;
+
+    expect(started).toBe(6);
+    expect(reads()).toBe(started);
+    expect(el.querySelector('.quote-item')).toBeNull();
+  });
+
+  it('preserves note order across batches, skipping individual failures', async () => {
+    const files = Array.from({ length: 10 }, (_, i) => ({ path: `${i}.md`, basename: String(i) }));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { block, el, rendered, reads } = mountQuotes({ tag: '#order', maxItems: 0 }, files, async file => {
+        if (file.path === '0.md') await Promise.resolve();
+        if (file.path === '1.md') throw new Error('unreadable');
+        return file.path;
+      });
+      await rendered;
+      expect(reads()).toBe(files.length);
+      expect(log).toHaveBeenCalledTimes(1);
+      expect([...el.querySelectorAll('.quote-content')].map(e => e.textContent))
+        .toEqual(files.filter(f => f.path !== '1.md').map(f => f.path));
+      block.unload();
+    } finally { log.mockRestore(); }
+  });
+
+  it('does not show an error card for a single quote after unload', async () => {
+    const { block, el, rendered } = mountQuotes({ tag: '#late', maxItems: 1 }, [{ path: 'a.md', basename: 'a' }],
+      async () => { throw new Error('unreadable'); });
+    block.unload();
+    await rendered;
+    expect(el.querySelector('.insight-card')).toBeNull();
+  });
+
   it('says so when no note has the tag', async () => {
     const { el, rendered } = mountQuotes({ source: 'tag', tag: 'none', maxItems: 5 });
     await rendered;

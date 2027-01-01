@@ -13,7 +13,7 @@ function stubFactories(): void {
   BlockRegistry.register({
     type: 'voice-dictation',
     displayName: 'Voice',
-    defaultConfig: { folder: '', model: '', language: '', apiKey: '' },
+    defaultConfig: { folder: '', model: '', language: '', apiKey: '', apiKeyProvider: undefined },
     defaultSize: { w: 1, h: 1 },
     create: () => ({} as never),
   });
@@ -39,8 +39,10 @@ describe('sanitizeImportedConfig', () => {
     const { config, stripped } = sanitizeImportedConfig('voice-dictation', {
       folder: 'Voice',
       apiKey: 'sk-very-secret',
+      apiKeyProvider: 'gemini',
     });
     expect(config.apiKey).toBeUndefined();
+    expect(config.apiKeyProvider).toBeUndefined();
     expect(config.folder).toBe('Voice');
     expect(stripped).toContain('apiKey');
   });

@@ -1,6 +1,6 @@
-import { App, setIcon } from 'obsidian';
+import { App, Notice, setIcon } from 'obsidian';
 import { canAddBlock } from './blockLimit';
-import { GridStack, GridStackNode } from 'gridstack';
+import { GridStack } from 'gridstack';
 import { BlockInstance, IHomepagePlugin, LayoutConfig } from '../types';
 import { BaseBlock } from '../blocks/BaseBlock';
 import { BlockRegistry } from '../BlockRegistry';
@@ -26,7 +26,7 @@ export interface EditHandleBarHost {
   triggerRerender(): void;
   /** Hint to scroll-into-view the just-added duplicate when the next render lands. */
   setLastAddedBlockId(id: string): void;
-  shouldAutoHeight(instance: BlockInstance): boolean;
+  readGridPositions(blocks: BlockInstance[]): BlockInstance[];
 }
 
 /**
@@ -36,8 +36,7 @@ export interface EditHandleBarHost {
  *
  * Duplicate, move and remove read `plugin.activeBlocks()` at click time rather
  * than trusting the render-time `instance` closure, so a block whose position
- * changed between render and click stays consistent on disk. The settings draft
- * starts from the render-time `instance`.
+ * changed between render and click stays consistent on disk.
  */
 export function attachEditHandleBar(
   host: EditHandleBarHost,
@@ -97,38 +96,30 @@ export function attachEditHandleBar(
   settingsBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     const entry = host.blocks.get(instance.id);
-    if (!entry) return;
-    const onSave = (config: Record<string, unknown>) => {
-      const newBlocks = host.plugin.activeBlocks().map(b =>
-        b.id === instance.id ? { ...b, config } : b,
-      );
-      host.emitLayout(host.buildLayoutUpdate(newBlocks));
-      host.triggerRerender();
-    };
-    // In edit mode blocks aren't instantiated — create a temporary one for settings
-    let tempBlock: BaseBlock | null = null;
-    const block = entry.block ?? (() => {
-      const factory = BlockRegistry.get(instance.type);
-      if (!factory) return null;
-      tempBlock = factory.create(host.app, instance, host.plugin);
-      return tempBlock;
-    })();
+    const opened = host.plugin.activeBlocks().find(b => b.id === instance.id);
+    if (!entry || !opened) return;
+    const block = entry.block ?? BlockRegistry.get(opened.type)?.create(host.app, opened, host.plugin);
     if (!block) return;
-    // Teardown runs on both Save AND Cancel/Esc/X. Without the onClose hook the
-    // tempBlock would leak its registered intervals/events on every cancel.
-    const teardownTempBlock = () => {
-      if (tempBlock) {
-        tempBlock.unload();
-        tempBlock = null;
+    if (!entry.block) block.load();
+    const modal = new BlockSettingsModal(host.app, opened, block, draft => {
+      const blocks = host.plugin.activeBlocks();
+      const current = blocks.find(b => b.id === opened.id);
+      if (!current || current.type !== opened.type || host.blocks.get(opened.id) !== entry) {
+        new Notice('This block is no longer open. Copy your changes before closing settings.');
+        return false;
       }
-    };
-    const modal = new BlockSettingsModal(host.app, instance, block, (config) => {
-      teardownTempBlock();
-      onSave(config);
+      const config = mergeSettings(opened.config, draft, current.config);
+      if (!config) {
+        new Notice('These settings changed elsewhere. Copy your changes and reopen the block settings.');
+        return false;
+      }
+      host.emitLayout(host.buildLayoutUpdate(blocks.map(b => b === current ? { ...b, config } : b)));
+      host.triggerRerender();
+      return true;
     });
     const originalOnClose = modal.onClose.bind(modal);
     modal.onClose = () => {
-      teardownTempBlock();
+      if (!entry.block) block.unload();
       originalOnClose();
     };
     modal.open();
@@ -150,16 +141,13 @@ export function attachEditHandleBar(
       : instance.type;
     const modal = new RemoveBlockConfirmModal(host.app, () => {
       removeBtn.removeAttribute('data-remove-pending');
-      // Wrap the removeWidget + compact pair in batchUpdate so GridStack
-      // commits both operations atomically. Without this, a second remove
-      // arriving before the compact's reflow settled would read mid-state
-      // positions for posMap.
-      const gsItem = host.gridEl.querySelector(`[gs-id="${CSS.escape(instance.id)}"]`);
-      if (gsItem instanceof HTMLElement && host.gridStack) {
+      // Commit the removal and optional compaction before reading the surviving nodes.
+      const gsItem = host.gridEl.querySelector<HTMLElement>(`[gs-id="${CSS.escape(instance.id)}"]`);
+      if (gsItem && host.gridStack) {
         host.gridStack.batchUpdate();
         try {
           host.gridStack.removeWidget(gsItem);
-          host.gridStack.compact();
+          if (host.plugin.layout.compactLayout) host.gridStack.compact();
         } finally {
           host.gridStack.batchUpdate(false);
         }
@@ -170,32 +158,8 @@ export function attachEditHandleBar(
         host.blocks.delete(instance.id);
       }
       const remaining = host.plugin.activeBlocks().filter(b => b.id !== instance.id);
-      if (remaining.length === 0) {
-        host.emitLayout(host.buildLayoutUpdate([]));
-        host.triggerRerender();
-        return;
-      }
-      // Read compacted positions from GridStack and persist them
-      if (!host.gridStack) {
-        host.emitLayout(host.buildLayoutUpdate(remaining));
-        return;
-      }
-      const posMap = new Map<string, { x: number; y: number; w: number; h: number }>();
-      for (const el of host.gridStack.getGridItems()) {
-        const node = (el as HTMLElement & { gridstackNode?: GridStackNode }).gridstackNode;
-        const id = el.getAttribute('gs-id');
-        if (id && node) {
-          posMap.set(id, { x: node.x ?? 0, y: node.y ?? 0, w: node.w ?? 1, h: node.h ?? 1 });
-        }
-      }
-      const newBlocks = remaining.map(b => {
-        const pos = posMap.get(b.id);
-        if (!pos) return b;
-        const isAuto = host.shouldAutoHeight(b);
-        const update = isAuto ? { x: pos.x, y: pos.y, w: pos.w } : pos;
-        return { ...b, ...update };
-      });
-      host.emitLayout(host.buildLayoutUpdate(newBlocks));
+      host.emitLayout(host.buildLayoutUpdate(host.readGridPositions(remaining)));
+      if (!remaining.length) host.triggerRerender();
     }, label);
     // Clear the pending flag on cancel/close as well, otherwise a user who
     // clicks X then dismisses can never click X again.
@@ -214,6 +178,23 @@ export function attachEditHandleBar(
   }
 }
 
+/** Merge only edited JSON fields. Never combine a provider with a concurrently changed key. */
+function mergeSettings(
+  original: BlockInstance['config'], draft: BlockInstance['config'], live: BlockInstance['config'],
+): BlockInstance['config'] | null {
+  if (original === live) return draft;
+  const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
+  const keys = new Set([...Object.keys(original), ...Object.keys(draft)]);
+  const changed = [...keys].filter(key => !same(original[key], draft[key]));
+  const credentials = ['provider', 'apiKey', 'apiKeyProvider'];
+  if (credentials.some(key => changed.includes(key)) &&
+      credentials.some(key => !same(original[key], live[key]))) return null;
+  if (changed.some(key => !same(original[key], live[key]) && !same(draft[key], live[key]))) return null;
+  const merged = { ...live, ...Object.fromEntries(changed.map(key => [key, draft[key]])) };
+  for (const key of changed) if (!Object.hasOwn(draft, key)) delete merged[key];
+  return merged;
+}
+
 /**
  * Swap a block's position with its nearest spatial neighbor in the given
  * direction. "Nearest" is by reading order: prior block (up) or next block
@@ -223,32 +204,27 @@ export function attachEditHandleBar(
  */
 function swapWithNeighbor(host: EditHandleBarHost, instance: BlockInstance, direction: 'up' | 'down'): void {
   const blocks = host.plugin.activeBlocks();
-  const current = blocks.find(b => b.id === instance.id);
-  if (!current) return;
+  const ordered = [...blocks].sort((a, b) => a.y - b.y || a.x - b.x);
+  const index = ordered.findIndex(b => b.id === instance.id);
+  const first = direction === 'up' ? index - 1 : index;
+  const before = ordered[first];
+  const after = ordered[first + 1];
+  if (!before || !after) return;
 
+  // Keep the outside edges of a same-row pair fixed, including any gap between them.
   const columns = host.plugin.activeColumns();
-  const neighbor = blocks
-    .filter(b => b.id !== instance.id && (
-      direction === 'up'
-        ? (b.y < current.y || (b.y === current.y && b.x < current.x))
-        : (b.y > current.y || (b.y === current.y && b.x > current.x))
-    ))
-    .sort((a, b) => direction === 'up'
-      ? (b.y - a.y || b.x - a.x)
-      : (a.y - b.y || a.x - b.x),
-    )[0];
-  if (!neighbor) return;
+  const secondX = before.y === after.y ? after.x + after.w - before.w : after.x;
+  ordered[first] = { ...after, x: Math.max(0, Math.min(before.x, columns - after.w)), y: before.y };
+  ordered[first + 1] = { ...before, x: Math.max(0, Math.min(secondX, columns - before.w)), y: after.y };
 
-  // Swap positions, clamping x so that x + w <= columns
-  const newBlocks = blocks.map(b => {
-    if (b.id === current.id) {
-      return { ...b, x: Math.min(neighbor.x, Math.max(0, columns - current.w)), y: neighbor.y };
-    }
-    if (b.id === neighbor.id) {
-      return { ...b, x: Math.min(current.x, Math.max(0, columns - neighbor.w)), y: current.y };
-    }
-    return b;
-  });
-  host.emitLayout(host.buildLayoutUpdate(newBlocks));
+  // A taller or wider neighbor can collide with later blocks. Resolve before saving.
+  const bottom = new Array<number>(columns).fill(0);
+  const placed = new Map<string, BlockInstance>();
+  for (const b of ordered) {
+    const y = Math.max(b.y, ...bottom.slice(b.x, b.x + b.w));
+    bottom.fill(y + b.h, b.x, b.x + b.w);
+    placed.set(b.id, y === b.y ? b : { ...b, y });
+  }
+  host.emitLayout(host.buildLayoutUpdate(blocks.map(b => placed.get(b.id) ?? b)));
   host.triggerRerender();
 }

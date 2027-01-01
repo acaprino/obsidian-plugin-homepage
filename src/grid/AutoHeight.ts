@@ -71,71 +71,51 @@ export class AutoHeightManager {
     const batch = Array.from(this.pending.values());
     this.pending.clear();
 
-    // The grid stays static: GridStack's update(), batchUpdate() and compact() do not
-    // read `staticGrid`. Lifting it for a batch built a drag and a resize object, with
-    // three resize handles, for every item, on every batch.
-    let anyResized = false;
+    const cards = [];
     for (const { gsEl, instance } of batch) {
-      if (this.measureAndResize(gsEl, instance)) anyResized = true;
+      if (!gsEl.isConnected) continue;
+      const wrapper = gsEl.querySelector<HTMLElement>('.homepage-block-wrapper');
+      if (wrapper?.classList.contains('block-collapsed')) continue;
+      const content = gsEl.querySelector<HTMLElement>(`[${AUTO_HEIGHT_ATTR}]`);
+      const header = gsEl.querySelector<HTMLElement>('.block-header-zone');
+      if (!content || !header) continue;
+      const body = gsEl.querySelector<HTMLElement>('.block-content');
+      cards.push({ gsEl, instance, wrapper, content, header, body });
     }
+    if (!cards.length) return;
 
-    // Repack ALL blocks after any auto-height change so those below shift up to
-    // fill gaps left by shrinking blocks. Always repack (regardless of compactLayout)
-    // because auto-height blocks don't persist their height — initial placement
-    // uses the stale saved h until the first repack with measured values.
-    if (anyResized) {
-      this.host.repackGridNodes();
-      this.host.persistLayoutDebounced();
+    // Measure all cards at their natural height before any GridStack writes.
+    const changes = [];
+    for (const { body } of cards) body?.classList.add('hp-no-transition', 'hp-auto-rows');
+    try {
+      for (const { gsEl, instance, wrapper, content, header } of cards) {
+        const contentH = content.offsetHeight;
+        if (contentH <= 0) continue;
+        const rows = this.rowsFor(gridStack, wrapper, contentH, header.offsetHeight);
+        const node = (gsEl as HTMLElement & { gridstackNode?: GridStackNode }).gridstackNode;
+        if (rows !== (node?.h ?? instance.h)) changes.push({ gsEl, rows });
+      }
+    } finally {
+      for (const { body } of cards) body?.classList.remove('hp-auto-rows');
+      // One shared reflow commits the restored rows before transitions resume.
+      void gridStack.el.offsetHeight;
+      for (const { body } of cards) body?.classList.remove('hp-no-transition');
     }
+    if (!changes.length) return;
+    gridStack.batchUpdate();
+    try {
+      for (const { gsEl, rows } of changes) gridStack.update(gsEl, { h: rows });
+      this.host.repackGridNodes();
+    } finally {
+      gridStack.batchUpdate(false);
+    }
+    this.host.persistLayoutDebounced();
   }
 
-  /**
-   * Measure a block's natural content height and update its GridStack row count.
-   * Returns true when the height actually changed.
-   */
-  private measureAndResize(gsEl: HTMLElement, instance: BlockInstance): boolean {
-    const { gridStack } = this.host;
-    if (!gridStack || !gsEl.isConnected) return false;
-
-    // A collapsed block must keep its 1-row height. Skip measurement entirely so
-    // a width change (which dispatches request-auto-height) can't re-expand it:
-    // the collapsed .block-content is forced to grid-template-rows:0fr, but the
-    // measurement path below temporarily switches it to max-content, which would
-    // otherwise read the full natural height and grow the collapsed cell.
-    const wrapperEl = gsEl.querySelector('.homepage-block-wrapper');
-    if (wrapperEl?.classList.contains('block-collapsed')) return false;
-
-    const contentEl = gsEl.querySelector<HTMLElement>(`[${AUTO_HEIGHT_ATTR}]`);
-    const headerZone = gsEl.querySelector<HTMLElement>('.block-header-zone');
-    if (!contentEl || !headerZone) return false;
-
-    // grid-template-rows: 1fr constrains the content to the available flex space.
-    // Temporarily switch to max-content so the block reports its natural height.
-    // Disable the CSS transition first — otherwise the discrete 1fr→max-content
-    // transition keeps the computed value as 1fr at t=0 and offsetHeight returns
-    // the constrained height instead of the natural content height.
-    const blockContent = gsEl.querySelector<HTMLElement>('.block-content');
-    if (blockContent) {
-      blockContent.addClass('hp-no-transition');
-      blockContent.addClass('hp-auto-rows');
-    }
-
-    // Batch all DOM reads before writes to avoid layout thrashing.
-    const contentH = contentEl.offsetHeight;
-    const headerH = headerZone.offsetHeight;
-
-    if (blockContent) {
-      blockContent.removeClass('hp-auto-rows');
-      void blockContent.offsetHeight; // force reflow so the transition doesn't animate
-      blockContent.removeClass('hp-no-transition');
-    }
-
-    if (contentH <= 0) return false;
-
-    const wrapper = gsEl.querySelector<HTMLElement>('.homepage-block-wrapper');
-    const wrapperStyle = wrapper ? window.getComputedStyle(wrapper) : null;
+  private rowsFor(gridStack: GridStack, wrapper: HTMLElement | null, contentH: number, headerH: number): number {
+    const wrapperStyle = wrapper?.win.getComputedStyle(wrapper);
     const pad = wrapperStyle
-      ? parseFloat(wrapperStyle.paddingTop) + parseFloat(wrapperStyle.paddingBottom)
+      ? (parseFloat(wrapperStyle.paddingTop) || 0) + (parseFloat(wrapperStyle.paddingBottom) || 0)
       : 24;
     const gap = wrapperStyle ? parseFloat(wrapperStyle.gap) || 0 : 0;
     // Count gaps: header-zone + optional divider + block-content = 2-3 children
@@ -148,14 +128,6 @@ export class AutoHeightManager {
     const SAFETY_BUFFER = 4;
     const totalH = headerH + pad + contentH + (gap * gapCount) + margin * 2 + SAFETY_BUFFER;
     const cell = gridStack.getCellHeight();
-    const rows = Math.max(1, Math.ceil(totalH / cell));
-
-    const node = (gsEl as HTMLElement & { gridstackNode?: GridStackNode }).gridstackNode;
-    const currentH = node?.h ?? instance.h;
-    if (rows !== currentH) {
-      gridStack.update(gsEl, { h: rows });
-      return true;
-    }
-    return false;
+    return Math.max(1, Math.ceil(totalH / cell));
   }
 }

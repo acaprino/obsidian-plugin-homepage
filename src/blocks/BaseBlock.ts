@@ -5,6 +5,9 @@ import { dailyEpochDay } from '../utils/dailySeed';
 /** Regex for the shared `_titleSize` config key — h1 through h6. */
 export const TITLE_SIZE_RE = /^h[1-6]$/;
 
+/** Bound simultaneous image decodes or vault reads per render. */
+const RENDER_CONCURRENCY = 6;
+
 export abstract class BaseBlock extends Component {
   private _headerContainer: HTMLElement | null = null;
   private _scheduleTimer: number | null = null;
@@ -109,6 +112,18 @@ export abstract class BaseBlock extends Component {
     hint.createDiv({ cls: 'block-empty-hint-text', text: message });
   }
 
+  /** A failed render must not replace a newer render or write into an unloaded block. */
+  protected async renderWithFallback(el: HTMLElement, render: Promise<void>, message: string): Promise<void> {
+    const gen = this._renderGen;
+    try {
+      await render;
+    } catch (e) {
+      if (this.isStale(gen)) return;
+      console.error(`[Homepage Blocks] ${this.constructor.name} failed to render:`, e);
+      this.renderErrorHint(el, message);
+    }
+  }
+
   /**
    * Make vault links work in Markdown rendered with the static
    * `MarkdownRenderer.render`. That call only builds the DOM: reading view,
@@ -144,6 +159,7 @@ export abstract class BaseBlock extends Component {
    * so GridLayout can recalculate the block's row height.
    */
   protected scheduleRender(delayMs: number, fn: (el: HTMLElement) => void | Promise<void>): void {
+    if (!this.containerEl) return;
     if (this._scheduleTimer !== null) window.clearTimeout(this._scheduleTimer);
     this._scheduleTimer = window.setTimeout(() => {
       this._scheduleTimer = null;
@@ -162,7 +178,12 @@ export abstract class BaseBlock extends Component {
         return;
       }
       if (result instanceof Promise) {
-        result.then(() => this.requestAutoHeight()).catch(fail);
+        const gen = this._renderGen;
+        result.then(() => {
+          if (!this.isStale(gen)) this.requestAutoHeight();
+        }).catch(e => {
+          if (!this.isStale(gen)) fail(e);
+        });
       } else {
         this.requestAutoHeight();
       }
@@ -247,12 +268,29 @@ export abstract class BaseBlock extends Component {
     return ++this._renderGen;
   }
 
-  /** Returns true if a newer render was started after the given generation. */
+  /** A newer render or unload invalidates earlier work. */
   protected isStale(generation: number): boolean {
     return generation !== this._renderGen;
   }
 
+  /** Preserve input order and stop taking work as soon as the render becomes stale. */
+  protected async mapRenderItems<T, R>(gen: number, items: T[], load: (item: T) => Promise<R>): Promise<R[]> {
+    const results: R[] = [];
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < items.length && !this.isStale(gen)) {
+        const index = next++;
+        results[index] = await load(items[index]);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(RENDER_CONCURRENCY, items.length) }, worker));
+    return results;
+  }
+
   onunload(): void {
+    this.nextGeneration();
+    this.containerEl = null;
+    this._headerContainer = null;
     if (this._scheduleTimer !== null) {
       window.clearTimeout(this._scheduleTimer);
       this._scheduleTimer = null;

@@ -88,10 +88,9 @@ async function backupDataFile(
     const text = knownText ?? await adapter.read(dataPath);
     const base = `${dataPath}.invalid`;
     let target = base;
-    try {
-      if (await adapter.exists(base)) target = `${base}.${Date.now()}`;
-    } catch {
-      // exists() failed: fall back to the base name rather than refusing to back up.
+    if (await adapter.exists(base)) {
+      target = `${base}.${Date.now()}`;
+      if (await adapter.exists(target)) throw new Error('Backup destination already exists');
     }
     await adapter.write(target, text);
     return target;
@@ -141,7 +140,7 @@ export function loadProblemMessage(problem: LoadProblem, backupPath: string | nu
     ? 'data.json could not be read, so the default layout was loaded.'
     : problem.kind === 'unusable'
       ? 'data.json does not hold a usable layout, so the default blocks were loaded.'
-      : `${problem.count} block(s) couldn't be loaded (invalid, or past the limit of ${MAX_BLOCKS}) and were removed.`;
+      : `${problem.count} block(s) couldn't be loaded (invalid, conflicting ID, or past the limit of ${MAX_BLOCKS}) and were removed.`;
   const backup = backupPath
     ? ` The original file was saved as ${fileName(backupPath)}.`
     : ' The original file could not be backed up, so nothing will be saved until it can be; data.json is kept as it is.';

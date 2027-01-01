@@ -6,7 +6,7 @@ export default defineConfig({
     alias: {
       // Obsidian is externalized by esbuild — in tests we swap in a hand-written
       // mock that implements just the API surface the plugin uses.
-      obsidian: path.resolve(__dirname, 'tests/__mocks__/obsidian.ts'),
+      obsidian: path.resolve(import.meta.dirname, 'tests/__mocks__/obsidian.ts'),
     },
   },
   test: {

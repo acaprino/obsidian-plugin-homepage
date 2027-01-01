@@ -49,6 +49,19 @@ const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 beforeEach(() => { document.body.empty(); });
 
+it.each(['resolved', 'rejected'])('ignores a %s embedded note read after unload', async outcome => {
+  const v = makeVault({ 'Old.md': 'late text' });
+  if (outcome === 'rejected') v.vault.read = async () => { throw new Error('late error'); };
+  const instance: BlockInstance = { id: 'e1', type: 'embedded-note', x: 0, y: 0, w: 1, h: 3, config: { filePath: 'Old.md' } };
+  const block = new EmbeddedNoteBlock({ vault: v.vault } as unknown as App, instance, makePlugin([instance]));
+  const el = document.body.createDiv();
+  block.load();
+  const rendered = block.render(el);
+  block.unload();
+  await rendered;
+  expect(el.querySelector('.embedded-note-content')?.textContent).toBe('');
+});
+
 describe('EmbeddedNoteBlock after its note is renamed', () => {
   it('re-renders when the renamed note is edited (AP-2)', async () => {
     const v = makeVault({ 'Old.md': 'first version' });

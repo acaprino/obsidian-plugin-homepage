@@ -1,4 +1,5 @@
-import { App, Modal, Notice, Setting, TFolder, moment, setIcon, requestUrl } from 'obsidian';
+import { App, Modal, Notice, Setting, TFolder, setIcon, requestUrl } from 'obsidian';
+import { moment } from '../utils/moment';
 import { BaseBlock } from './BaseBlock';
 import { FolderSuggestModal } from '../utils/FolderSuggestModal';
 import { isEncrypted } from '../utils/apiKeyCrypto';
@@ -81,9 +82,18 @@ interface VoiceDictationConfig {
   triggerMode?: 'tap' | 'push';
   provider?: TranscriptionProvider;
   apiKey?: string;
+  apiKeyProvider?: TranscriptionProvider;
   model?: string;
   language?: string;
   noteTemplate?: string;
+}
+
+/** Legacy keys belong to the configured provider until the first switch. */
+function hasProviderKey(cfg: VoiceDictationConfig): cfg is VoiceDictationConfig & { apiKey: string } {
+  const provider = cfg.provider ?? 'whisper';
+  return (provider === 'whisper' || provider === 'gemini')
+    && typeof cfg.apiKey === 'string' && cfg.apiKey.trim() !== ''
+    && (cfg.apiKeyProvider === undefined || cfg.apiKeyProvider === provider);
 }
 
 type VoiceState = 'idle' | 'starting' | 'recording' | 'transcribing' | 'saved';
@@ -130,9 +140,7 @@ export class VoiceDictationBlock extends BaseBlock {
   // Cloud transcription (Whisper / Gemini)
   private mediaRecorder: MediaRecorder | null = null;
   private activeStream: MediaStream | null = null;
-  // Generation counter: invalidates stale async callbacks (onstop, transcription result) after
-  // a re-render, plugin unload, or a rapid stop→start sequence. Every recording captures the
-  // generation it started with and checks it before touching DOM / calling saveNote.
+  // Unload cancels a pending start or an active recording. After Stop, only UI updates expire.
   private recordingGen = 0;
 
   /** Push-to-talk: the button is pressed now. */
@@ -149,12 +157,6 @@ export class VoiceDictationBlock extends BaseBlock {
     el.addClass('voice-block');
     this.containerEl = el;
     this.setState(el, 'idle');
-    // Single cleanup registration for the active mic stream and the saved flash on unload
-    this.register(() => {
-      this.stopActiveStream();
-      if (this.flashTimer !== null) window.clearTimeout(this.flashTimer);
-    });
-
     this.renderHeader(el, blockTitle('voice-dictation'));
 
     const body = el.createDiv({ cls: 'voice-body' });
@@ -182,7 +184,7 @@ export class VoiceDictationBlock extends BaseBlock {
     flash.createSpan({ cls: 'voice-saved-label', text: 'Saved' });
 
     // Require an API key
-    if (!cfg.apiKey) {
+    if (!hasProviderKey(cfg)) {
       // A status line, not a Notice: render runs at every open, settings save and
       // edit-mode exit, and a Notice each time nags (N9).
       this.statusEl.setText('Add an API key in block settings');
@@ -253,8 +255,6 @@ export class VoiceDictationBlock extends BaseBlock {
 
     // Cleanup on unload
     this.register(() => {
-      // Invalidate any in-flight transcription so its result is discarded instead
-      // of hitting a detached DOM or creating a ghost saved-note.
       this.recordingGen++;
       if (this.mediaRecorder) {
         // Detach callbacks first so the stop event can't re-enter handleCloudStop.
@@ -264,6 +264,7 @@ export class VoiceDictationBlock extends BaseBlock {
         this.mediaRecorder = null;
       }
       this.stopActiveStream();
+      if (this.flashTimer !== null) window.clearTimeout(this.flashTimer);
       if (this.elapsedIntervalRef !== null) window.clearInterval(this.elapsedIntervalRef);
     });
   }
@@ -344,30 +345,36 @@ export class VoiceDictationBlock extends BaseBlock {
     return { templateIgnored };
   }
 
-  /**
-   * Keep a recording whose transcription failed: the audio as a file and a note
-   * that names the reason and embeds it, in the destination folder, so the user
-   * can listen to it or try again instead of losing it (M19, M63). Returns the
-   * audio file name.
-   */
-  private async saveFailedRecording(blob: Blob, mimeType: string, cfg: VoiceDictationConfig, reason: string): Promise<string> {
-    // A refused folder (`..`) must not cost the recording: the note goes to the vault root.
-    const dir = await this.resolveFolder(cfg.folder ?? '').catch((e: unknown) => {
-      if (e instanceof NoteSaveError) return '';
-      throw e;
-    });
+  /** Preserve whichever of the audio and transcript the vault can still accept. */
+  private async saveFailedRecording(
+    blob: Blob, mimeType: string, cfg: VoiceDictationConfig, reason: string, transcript: string,
+  ): Promise<string> {
+    // A finished transcript means saving in the chosen folder already failed.
+    const dir = transcript ? '' : await this.resolveFolder(cfg.folder ?? '').catch(() => '');
     const stamp = moment().format('YYYY-MM-DD HH-mm-ss');
     const notePath = uniqueFilePath(dir, stamp, 'md', this.fileExists);
     const fileName = `${stamp}.${audioExtension(mimeType)}`;
     // The audio goes where Obsidian keeps attachments for that note, as a pasted
     // recording would; beside the note when the host offers no such setting.
-    const audioPath = this.app.fileManager?.getAvailablePathForAttachment
-      ? await this.app.fileManager.getAvailablePathForAttachment(fileName, notePath)
-      : uniqueFilePath(dir, stamp, audioExtension(mimeType), this.fileExists);
-    await this.app.vault.createBinary(audioPath, await blob.arrayBuffer());
+    let audioPath: string;
+    try {
+      audioPath = this.app.fileManager?.getAvailablePathForAttachment
+        ? await this.app.fileManager.getAvailablePathForAttachment(fileName, notePath)
+        : uniqueFilePath(dir, stamp, audioExtension(mimeType), this.fileExists);
+      await this.app.vault.createBinary(audioPath, await blob.arrayBuffer());
+    } catch (e: unknown) {
+      if (!transcript) throw e;
+      await this.app.vault.create(notePath, transcript);
+      return `The transcript was saved as ${notePath}.`;
+    }
     const name = audioPath.slice(audioPath.lastIndexOf('/') + 1);
-    await this.app.vault.create(notePath, `${reason}\n\n![[${name}]]\n`);
-    return name;
+    const content = [reason, transcript, `![[${name}]]\n`].filter(Boolean).join('\n\n');
+    try {
+      await this.app.vault.create(notePath, content);
+    } catch {
+      return `Only the audio was saved as ${audioPath}.`;
+    }
+    return `The recording was saved as ${audioPath}. See ${notePath}.`;
   }
 
   private readonly fileExists = (path: string): boolean => this.app.vault.getAbstractFileByPath(path) !== null;
@@ -410,9 +417,9 @@ export class VoiceDictationBlock extends BaseBlock {
   private async startRecording(): Promise<void> {
     const el = this.containerEl;
     if (!el || this.getState(el) !== 'idle') return;
-    const cfg = this.instance.config as VoiceDictationConfig;
-
-    if (!cfg.apiKey || isEncrypted(cfg.apiKey)) {
+    // Keep the approved provider and key together through the asynchronous upload.
+    const cfg: VoiceDictationConfig = { ...this.instance.config };
+    if (!hasProviderKey(cfg) || isEncrypted(cfg.apiKey)) {
       new Notice('API key required — configure it in block settings');
       return;
     }
@@ -504,13 +511,9 @@ export class VoiceDictationBlock extends BaseBlock {
     };
 
     recorder.onstop = () => {
-      // Stale recorder from a previous tap: the block has already started a
-      // new recording or was unloaded. Drop these chunks, don't touch DOM.
-      if (gen !== this.recordingGen) {
-        stream.getTracks().forEach(t => t.stop());
-        return;
-      }
-      void this.handleCloudStop(el, gen, chunks, recordedMimeType);
+      if (this.activeStream === stream) this.stopActiveStream();
+      if (this.mediaRecorder === recorder) this.mediaRecorder = null;
+      void this.handleCloudStop(el, gen, chunks, recordedMimeType, cfg);
     };
 
     try {
@@ -539,9 +542,12 @@ export class VoiceDictationBlock extends BaseBlock {
   }
 
   private stopRecording(el: HTMLElement): void {
-    if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
+    const recorder = this.mediaRecorder;
+    if (recorder && recorder.state !== 'inactive') {
       this.setState(el, 'transcribing');
-      this.mediaRecorder.stop();
+      // Stop queues the final data and stop events. Unload must not detach those callbacks.
+      this.mediaRecorder = null;
+      recorder.stop();
     }
   }
 
@@ -557,14 +563,13 @@ export class VoiceDictationBlock extends BaseBlock {
     gen: number,
     chunks: Blob[],
     mimeType: string,
+    cfg: VoiceDictationConfig,
   ): Promise<void> {
-    const cfg = this.instance.config as VoiceDictationConfig;
     const blob = new Blob(chunks, { type: mimeType });
-
-    this.stopActiveStream();
+    const live = () => gen === this.recordingGen && el.isConnected;
 
     if (blob.size === 0) {
-      if (gen === this.recordingGen && el.isConnected) {
+      if (live()) {
         new Notice('No audio captured');
         this.setState(el, 'idle');
       }
@@ -573,49 +578,30 @@ export class VoiceDictationBlock extends BaseBlock {
 
     const provider = cfg.provider ?? 'whisper';
     let transcript = '';
+    let templateIgnored: boolean;
     try {
       if (blob.size > PROVIDER_MAX_BYTES[provider]) throw new RecordingTooLargeError('recording too large');
       transcript = provider === 'gemini'
         ? await this.transcribeWithGemini(blob, cfg, mimeType)
         : await this.transcribeWithWhisper(blob, cfg, mimeType);
+      ({ templateIgnored } = await this.saveNote(transcript, cfg));
     } catch (err: unknown) {
-      // Log only the status / message — the raw body may contain user-supplied text.
-      const safe = err instanceof Error ? err.message : 'unknown error';
-      console.error('[Homepage Blocks] VoiceDictation transcription failed:', safe);
-      // Kept whatever happened to the block meanwhile: a sync reload, a settings
-      // change or a closed tab during the request must not lose the recording.
-      const reason = failureMessage(err);
-      const saved = await this.saveFailedRecording(blob, mimeType, cfg, reason).catch((e: unknown) => {
-        console.error('[Homepage Blocks] VoiceDictation could not keep the recording:', e instanceof Error ? e.message : 'unknown error');
-        return null;
+      const reason = transcript
+        ? err instanceof NoteSaveError ? err.message : 'Failed to save note.'
+        : failureMessage(err);
+      // Provider and vault errors may contain private content.
+      console.error('[Homepage Blocks] VoiceDictation failed:', err instanceof Error ? err.name : 'unknown error');
+      const result = await this.saveFailedRecording(blob, mimeType, cfg, reason, transcript).catch((e: unknown) => {
+        console.error('[Homepage Blocks] VoiceDictation recovery failed:', e instanceof Error ? e.name : 'unknown error');
+        return 'Could not save the recording.';
       });
-      new Notice(saved ? `${reason} The recording was saved as ${saved}.` : reason, 10_000);
-      if (gen === this.recordingGen && el.isConnected) this.setState(el, 'idle');
+      new Notice(`${reason} ${result}`, 10_000);
+      if (live()) this.setState(el, 'idle');
       return;
     }
 
-    // Bail if the recording was superseded OR the block was unloaded while we were
-    // waiting on the API. Without this, the transcript would be persisted anyway
-    // and surface as a ghost note the user didn't expect.
-    if (gen !== this.recordingGen || !el.isConnected) return;
-
-    if (!transcript) {
-      this.setState(el, 'idle');
-      return;
-    }
-
-    try {
-      const { templateIgnored } = await this.saveNote(transcript, cfg);
-      if (templateIgnored) new Notice('Note template ignored: {{transcript}} sits inside a link or an HTML tag.');
-      if (gen === this.recordingGen && el.isConnected) this.showSavedFlash(el);
-    } catch (e: unknown) {
-      const safe = e instanceof Error ? e.message : 'unknown error';
-      console.error('[Homepage Blocks] VoiceDictation save failed:', safe);
-      if (gen === this.recordingGen && el.isConnected) {
-        new Notice(e instanceof NoteSaveError ? e.message : 'Failed to save note');
-        this.setState(el, 'idle');
-      }
-    }
+    if (templateIgnored) new Notice('Note template ignored: {{transcript}} sits inside a link or an HTML tag.');
+    if (live()) this.showSavedFlash(el);
   }
 
   // ── Whisper transcription ───────────────────────────────────────────────
@@ -727,6 +713,7 @@ export class VoiceDictationBlock extends BaseBlock {
     // the settings open: a re-render after typing (a provider change) must not
     // lose it, or clearing the field would erase it for that device (M56).
     const otherDeviceKey = cfg.apiKey && isEncrypted(cfg.apiKey) ? cfg.apiKey : null;
+    const originalProvider = cfg.apiKeyProvider ?? cfg.provider ?? 'whisper';
     const renderSettings = () => {
       body.empty();
 
@@ -766,16 +753,18 @@ export class VoiceDictationBlock extends BaseBlock {
            .addOption('gemini', 'Gemini')
            .setValue(cfg.provider ?? 'whisper')
            .onChange(v => {
-             cfg.provider = v as TranscriptionProvider;
+             if (v !== 'whisper' && v !== 'gemini') return;
+             if (cfg.apiKey) cfg.apiKeyProvider ??= cfg.provider ?? 'whisper';
+             cfg.provider = v;
              // Reset model to default for new provider
-             cfg.model = DEFAULT_MODELS[v as TranscriptionProvider];
+             cfg.model = DEFAULT_MODELS[v];
              // Re-render body to update model dropdown and API key placeholder
              renderSettings();
            });
         });
 
       // Consent is remembered per provider on this device; this is the way back (N18).
-      const provider = cfg.provider ?? 'whisper';
+      const provider = cfg.provider === 'gemini' ? 'gemini' : 'whisper';
       if (hasConsent(this.app, provider)) {
         new Setting(body)
           .setName('Upload consent')
@@ -784,7 +773,7 @@ export class VoiceDictationBlock extends BaseBlock {
       }
 
       // API key (label + placeholder change based on provider)
-      const isGemini = (cfg.provider ?? 'whisper') === 'gemini';
+      const isGemini = provider === 'gemini';
       // Show an empty field for another device's key, and keep that key unless a
       // new one is typed, so clearing the field cannot erase it for that device.
       new Setting(body)
@@ -792,15 +781,20 @@ export class VoiceDictationBlock extends BaseBlock {
         .setDesc(`${isGemini ? 'Google AI API key for Gemini.' : 'OpenAI API key for Whisper.'} Encrypted at rest with a key that never leaves this device, so other devices cannot read it; entering a key on another device replaces it. Never included in layout exports.`)
         .addText(t => {
           t.inputEl.type = 'password';
-          t.setPlaceholder(otherDeviceKey ? 'Stored key unreadable on this device' : isGemini ? 'AIza...' : 'sk-...')
-           .setValue(cfg.apiKey && isEncrypted(cfg.apiKey) ? '' : cfg.apiKey ?? '')
-           .onChange(v => { cfg.apiKey = v.trim() || (otherDeviceKey ?? ''); });
+          t.setPlaceholder(otherDeviceKey && originalProvider === provider ? 'Stored key unreadable on this device' : isGemini ? 'AIza...' : 'sk-...')
+           .setValue(hasProviderKey(cfg) && !isEncrypted(cfg.apiKey) ? cfg.apiKey : '')
+           .onChange(v => {
+             const key = v.trim();
+             cfg.apiKey = key || (otherDeviceKey ?? '');
+             if (key) cfg.apiKeyProvider = provider;
+             else if (otherDeviceKey) cfg.apiKeyProvider = originalProvider;
+             else delete cfg.apiKeyProvider;
+           });
         });
 
       // Model: the current models of the provider, or any id typed as a custom one (M15)
-      const modelProvider = cfg.provider ?? 'whisper';
-      const models = PROVIDER_MODELS[modelProvider];
-      const current = effectiveModel(modelProvider, cfg.model);
+      const models = PROVIDER_MODELS[provider];
+      const current = effectiveModel(provider, cfg.model);
       const isCustom = !(current in models);
       let customEl: HTMLElement | null = null;
       new Setting(body)
@@ -819,7 +813,7 @@ export class VoiceDictationBlock extends BaseBlock {
         .setName('Custom model')
         .setDesc('A model ID the provider offers, for example one released after this plugin version.')
         .addText(t => {
-          t.setPlaceholder(DEFAULT_MODELS[modelProvider])
+          t.setPlaceholder(DEFAULT_MODELS[provider])
            .setValue(isCustom ? current : '')
            .onChange(v => {
              const id = v.trim();

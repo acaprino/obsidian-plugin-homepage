@@ -29,14 +29,11 @@ export function abortActiveLightbox(): void {
   activeLightbox = null;
 }
 
-function openMediaLightbox(items: LightboxItem[], startIndex: number): AbortController | null {
+function openMediaLightbox(items: LightboxItem[], startIndex: number, opener: HTMLElement): AbortController | null {
   if (items.length === 0) return null;
   // Pin the document of the window the user clicked in (popout-safe): the
   // overlay, key handling and focus restore must all target the same document.
-  const doc = activeDocument;
-  // Remember the element that opened the lightbox (the gallery thumbnail) so
-  // focus can be restored there on close.
-  const opener = doc.activeElement instanceof HTMLElement ? doc.activeElement : null;
+  const doc = opener.doc;
   // Abort previous lightbox listeners and remove ONLY the overlay we own
   abortActiveLightbox();
 
@@ -104,7 +101,7 @@ function openMediaLightbox(items: LightboxItem[], startIndex: number): AbortCont
     ac.abort();
     if (activeLightbox?.ac === ac) activeLightbox = null;
     // Return focus to the opener so keyboard users land back where they were.
-    if (opener && opener.isConnected) opener.focus();
+    if (opener.isConnected) opener.focus();
   };
 
   // Focusable controls inside the overlay, in visual order: a video's own
@@ -201,27 +198,6 @@ function waitForImage(img: HTMLImageElement): Promise<void> {
   });
 }
 
-/**
- * Run async thunks with bounded concurrency. A large gallery folder would
- * otherwise fire hundreds of simultaneous thumbnail generations (full-image
- * decode + canvas.toBlob), spiking memory and blocking the main thread; a small
- * pool keeps a few in flight at a time while still completing all of them.
- */
-async function runWithConcurrency(thunks: Array<() => Promise<void>>, limit: number): Promise<void> {
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    while (next < thunks.length) {
-      const idx = next++;
-      await thunks[idx]();
-    }
-  };
-  const workers = Math.max(1, Math.min(limit, thunks.length));
-  await Promise.all(Array.from({ length: workers }, () => worker()));
-}
-
-/** Max concurrent thumbnail generations (full decode + canvas encode). */
-const THUMB_CONCURRENCY = 6;
-
 const DEBOUNCE_MS = 300;
 
 export class ImageGalleryBlock extends BaseBlock {
@@ -245,8 +221,6 @@ export class ImageGalleryBlock extends BaseBlock {
 
   onunload(): void {
     super.onunload();
-    // A thumbnail still generating finds its render stale and is not shown (or held).
-    this.nextGeneration();
     this.releaseThumbs();
     // Only clean up the lightbox if THIS block instance owns it.
     if (this.myLightboxAc && activeLightbox?.ac === this.myLightboxAc) {
@@ -280,10 +254,7 @@ export class ImageGalleryBlock extends BaseBlock {
     // One-time masonry observer cleanup for component teardown
     this.register(() => { this.masonryRo?.disconnect(); this.masonryRo = null; });
 
-    return this.loadAndRender(el).catch(e => {
-      console.error('[Homepage Blocks] ImageGalleryBlock failed to render:', e);
-      this.renderErrorHint(el, 'Couldn’t load this gallery — check the console for details.');
-    });
+    return this.renderWithFallback(el, this.loadAndRender(el), 'Couldn’t load this gallery — check the console for details.');
   }
 
   private isRelevantMedia(path: string): boolean {
@@ -374,7 +345,7 @@ export class ImageGalleryBlock extends BaseBlock {
     // than all-at-once, so a large folder doesn't fire hundreds of concurrent
     // decode/canvas operations. Cached hits and video metadata waits stay in
     // loadPromises (no heavy work to throttle).
-    const genThunks: Array<() => Promise<void>> = [];
+    const missing: { file: TFile; img: HTMLImageElement; wrapper: HTMLElement }[] = [];
     // Only use lazy loading in fixed-height (scrollable) mode — auto-height
     // needs all dimensions upfront for GridStack measurement.
     const useLazy = heightMode === 'fixed';
@@ -393,7 +364,7 @@ export class ImageGalleryBlock extends BaseBlock {
       wrapper.setAttribute('aria-label', file.basename);
 
       const index = i;
-      const action = () => { this.myLightboxAc = openMediaLightbox(lightboxItems, index); };
+      const action = () => { this.myLightboxAc = openMediaLightbox(lightboxItems, index, wrapper); };
       wrapper.addEventListener('click', action);
       wrapper.addEventListener('keydown', (e: KeyboardEvent) => {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); action(); }
@@ -413,14 +384,7 @@ export class ImageGalleryBlock extends BaseBlock {
           // Show shimmer placeholder while thumbnail is generated. Deferred into
           // the bounded pool below so decode/canvas work doesn't all fire at once.
           wrapper.addClass('gallery-item--loading');
-          genThunks.push(() =>
-            imageCache.get(this.app, file).then(entry => {
-              if (this.isStale(gen)) return;
-              this.showThumb(img, entry.thumbUrl);
-              wrapper.removeClass('gallery-item--loading');
-              return settle(img);
-            }),
-          );
+          missing.push({ file, img, wrapper });
         }
       } else if (VIDEO_EXTS.has(ext)) {
         wrapper.addClass('gallery-item-video');
@@ -453,7 +417,13 @@ export class ImageGalleryBlock extends BaseBlock {
     // Cached/video waits run unbounded; cache-miss generations run through a pool.
     await Promise.all([
       Promise.all(loadPromises),
-      runWithConcurrency(genThunks, THUMB_CONCURRENCY),
+      this.mapRenderItems(gen, missing, async ({ file, img, wrapper }) => {
+        const entry = await imageCache.get(this.app, file);
+        if (this.isStale(gen)) return;
+        this.showThumb(img, entry.thumbUrl);
+        wrapper.removeClass('gallery-item--loading');
+        await settle(img);
+      }),
     ]);
     if (this.isStale(gen)) return; // a newer render superseded this one
 

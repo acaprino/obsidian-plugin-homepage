@@ -7,8 +7,8 @@ import { clampConfigNumber } from './configRanges';
 /** Own-property check: an imported key such as `__proto__` must not match an inherited member. */
 const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
 
-/** Never carried by a clipboard layout: export removes both (HomepageSettingTab). */
-const ALWAYS_STRIPPED = new Set(['apiKey', 'customCss']);
+/** Never carried by a clipboard layout, even if a factory declares them. */
+const ALWAYS_STRIPPED = new Set(['apiKey', 'apiKeyProvider', 'customCss']);
 
 /**
  * True when an imported `value` has the JSON type of the factory's declared
@@ -63,8 +63,7 @@ const SHARED_VALIDATORS: Record<string, (v: unknown) => unknown> = {
 
 /**
  * Sanitize a single block's config at import time. Strips:
- *   - `apiKey` and `customCss` unconditionally (export removes both: a clipboard
- *     layout never carries credentials or raw CSS)
+ *   - credentials, their provider binding and raw CSS unconditionally
  *   - non-underscore keys the block factory doesn't declare in defaultConfig
  *   - declared keys whose value doesn't have the declared default's type
  * and clamps declared numbers to the settings ranges (configRanges.ts, M13).

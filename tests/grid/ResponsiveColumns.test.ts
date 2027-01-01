@@ -20,7 +20,7 @@ function makePlugin(blocks: BlockInstance[]): IHomepagePlugin {
   const plugin: IHomepagePlugin = {
     app: {} as App,
     layout: { ...getDefaultLayout(), blocks, columns: 3 } as LayoutConfig,
-    saveLayout: async (l) => { plugin.layout = l; },
+    saveLayout: async (l) => { plugin.layout = l; return 'saved'; },
     saveActiveBlocks: async (b) => { plugin.layout = { ...plugin.layout, blocks: b }; },
     updateBlockConfig: async () => {},
     isMobileActive: () => false,
@@ -97,6 +97,48 @@ describe('Responsive columns while the homepage tab is hidden', () => {
     resize(300);
 
     expect(grid.effectiveColumns).toBe(1);
+  });
+});
+
+describe('Responsive layouts depend on the target width, not previous breakpoints', () => {
+  it('reapplies the initial compact layout when returning to the desktop width', () => {
+    const { grid, resize } = renderView(1200, [clock('a', 0), clock('b', 0, { y: 7 })]);
+    const rows = () => grid.gridStack!.getGridItems().map(el => el.gridstackNode!.y);
+    expect(rows()).toEqual([0, 3]);
+    resize(350);
+    resize(1200);
+    expect(rows()).toEqual([0, 3]);
+    grid.destroy();
+  });
+
+  it('uses the saved width when going from one to two columns', () => {
+    const blocks = [clock('a', 0, { w: 2 }), clock('b', 2)];
+    const { grid, resize } = renderView(1200, blocks);
+    const width = () => grid.gridStack!.getGridItems().find(el => el.getAttribute('gs-id') === 'a')!.gridstackNode!.w;
+    resize(600);
+    expect(width()).toBe(2);
+    resize(350);
+    expect(width()).toBe(1);
+    resize(600);
+    expect(width()).toBe(2);
+    resize(1200);
+    expect(width()).toBe(2);
+    grid.destroy();
+  });
+
+  it('preserves reading order through an intermediate two-column layout', () => {
+    const blocks = Array.from('abcdef', (id, i) => clock(id, i % 3, { y: i < 3 ? 0 : 3 }));
+    const { grid, resize } = renderView(1200, blocks);
+    const order = () => grid.gridStack!.getGridItems().map(el => el.getAttribute('gs-id')).join('');
+    resize(350);
+    expect(order()).toBe('abcdef');
+    resize(1200);
+    resize(600);
+    resize(350);
+    expect(order()).toBe('abcdef');
+    resize(1200);
+    expect(grid.gridStack!.getGridItems().map(el => el.gridstackNode!.x)).toEqual([0, 1, 2, 0, 1, 2]);
+    grid.destroy();
   });
 });
 

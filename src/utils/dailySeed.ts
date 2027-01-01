@@ -1,4 +1,4 @@
-import { moment } from 'obsidian';
+import { moment } from './moment';
 
 const MS_PER_DAY = 86_400_000;
 

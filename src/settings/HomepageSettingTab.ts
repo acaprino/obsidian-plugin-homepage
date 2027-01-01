@@ -70,6 +70,18 @@ export class HomepageSettingTab extends PluginSettingTab {
     await this.reloadOpenHomepages();
   }
 
+  /** A failed replacement must not become the starting point for the next edit. */
+  private async replaceLayout(next: LayoutConfig): Promise<boolean> {
+    const previous = this.plugin.layout;
+    const result = await this.plugin.saveLayout(next);
+    if (result === 'failed' || result === 'blocked') {
+      if (this.plugin.layout === next) this.plugin.layout = previous;
+      return false;
+    }
+    await this.reloadOpenHomepages();
+    return true;
+  }
+
   /** Briefly change a button's label, then restore it. Timeout is auto-cleaned on plugin unload. */
   private flashButton(btn: { setButtonText(text: string): unknown }, label: string, original: string, ms = 2000): void {
     btn.setButtonText(label);
@@ -286,16 +298,14 @@ export class HomepageSettingTab extends PluginSettingTab {
           confirm: 'Copy',
         }, async () => {
           this.finishEditSessions();
-          // Drop any apiKey: the desktop device-key ciphertext can't be
-          // decrypted on another device anyway, and carrying the in-memory
-          // plaintext here would leak it into the synced mobile layout (and,
-          // under a transient WebCrypto failure, persist it as plaintext at
-          // rest). The user re-enters the key on mobile.
-          const copied = fitBlocksToColumns(this.plugin.layout.blocks, this.plugin.layout.mobileColumns, newId)
-            .map(b => ('apiKey' in b.config ? { ...b, config: { ...b.config, apiKey: '' } } : b));
-          await this.plugin.saveLayout({ ...dropPreserved(this.plugin.layout, 'mobileBlocks'), mobileBlocks: copied });
-          await this.reloadOpenHomepages();
-          this.flashButton(btn, 'Copied!', 'Copy to mobile');
+          // Device-specific credentials stay on the desktop.
+          const copied = fitBlocksToColumns(this.plugin.layout.blocks, this.plugin.layout.mobileColumns, newId);
+          for (const b of copied) {
+            delete b.config.apiKey;
+            delete b.config.apiKeyProvider;
+          }
+          const ok = await this.replaceLayout({ ...dropPreserved(this.plugin.layout, 'mobileBlocks'), mobileBlocks: copied });
+          this.flashButton(btn, ok ? 'Copied!' : 'Copy failed', 'Copy to mobile');
         }).open()),
       );
 
@@ -372,8 +382,7 @@ export class HomepageSettingTab extends PluginSettingTab {
             getDefaultLayout(),
             this.plugin.isMobileActive(),
           );
-          await this.plugin.saveLayout(next);
-          await this.reloadOpenHomepages();
+          await this.replaceLayout(next);
         }).open()),
       );
   }
@@ -394,12 +403,9 @@ export class HomepageSettingTab extends PluginSettingTab {
             // Without data from a newer version: an import drops it anyway (M58).
             const exportLayout = structuredClone(this.plugin.layout);
             delete exportLayout.preserved;
-            for (const block of exportLayout.blocks) {
+            for (const block of [...exportLayout.blocks, ...exportLayout.mobileBlocks]) {
               delete block.config.apiKey;
-              delete block.config.customCss;
-            }
-            for (const block of exportLayout.mobileBlocks) {
-              delete block.config.apiKey;
+              delete block.config.apiKeyProvider;
               delete block.config.customCss;
             }
             const json = JSON.stringify(exportLayout, null, 2);
@@ -436,35 +442,40 @@ export class HomepageSettingTab extends PluginSettingTab {
             this.flashButton(btn, 'Invalid JSON', 'Import from clipboard');
             return;
           }
-          // Well-formed JSON that isn't a layout object (a bare string, array
-          // or number) would otherwise validate to full defaults and silently
-          // overwrite the user's layout on confirm. Abort instead.
-          let corrupt = false;
-          const validated = validateLayout(parsed, () => { corrupt = true; });
-          if (corrupt) {
+          // A missing file gets defaults at startup. Clipboard input must actually
+          // contain a layout, including for a deliberately empty homepage.
+          if (!parsed || typeof parsed !== 'object' ||
+              !('blocks' in parsed || 'mobileBlocks' in parsed) ||
+              ('blocks' in parsed && !Array.isArray(parsed.blocks)) ||
+              ('mobileBlocks' in parsed && !Array.isArray(parsed.mobileBlocks))) {
             this.flashButton(btn, 'Not a layout', 'Import from clipboard');
             return;
           }
+          let skipped = 0;
+          const validated = validateLayout(parsed, undefined, count => { skipped += count; });
+          if (validated.preserved) skipped += validated.preserved.blocks.length + validated.preserved.mobileBlocks.length;
           // Scrub apiKey + unknown config fields from the imported layout.
           // Imported layouts must never carry credentials, and a hand-crafted
           // payload with extra keys would be trusted by the block-specific cast.
           const { layout: safe, strippedCount } = sanitizeImportedLayout(validated);
-          const blockTypes = safe.blocks.map(b => b.type);
+          const imported = [...safe.blocks, ...safe.mobileBlocks];
+          const blockTypes = [...new Set(imported.map(b => b.type))];
           // Import replaces the whole layout, including any block that holds a
           // saved (encrypted) API key. Warn so the user isn't surprised that
           // importing silently drops a stored credential.
           const hadKey = [...this.plugin.layout.blocks, ...this.plugin.layout.mobileBlocks]
             .some(b => typeof b.config.apiKey === 'string' && b.config.apiKey.length > 0);
-          const summary = `${safe.blocks.length} block(s): ${[...new Set(blockTypes)].join(', ')}`
+          const summary = `${safe.blocks.length} desktop and ${safe.mobileBlocks.length} mobile block(s)`
+            + (blockTypes.length ? ` · ${blockTypes.join(', ')}` : '')
+            + (skipped > 0 ? ` · ${skipped} block(s) will be skipped` : '')
             + (strippedCount > 0 ? ` · stripped ${strippedCount} unsafe / unknown field(s)` : '')
             + (hadKey ? ' · your saved API key will be removed' : '');
           // Content that is rendered or written into notes is listed, and can be
           // left out of the import (M11, M12).
           new ConfirmImportModal(this.app, summary, findActiveContent(safe), async (choice) => {
             this.finishEditSessions();
-            await this.plugin.saveLayout(choice === 'all' ? safe : withoutActiveContent(safe));
-            await this.reloadOpenHomepages();
-            this.flashButton(btn, 'Imported!', 'Import from clipboard');
+            const ok = await this.replaceLayout(choice === 'all' ? safe : withoutActiveContent(safe));
+            this.flashButton(btn, ok ? 'Imported!' : 'Import failed', 'Import from clipboard');
           }).open();
         })());
       });

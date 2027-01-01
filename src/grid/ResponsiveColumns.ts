@@ -1,4 +1,4 @@
-import { GridStack, GridStackNode } from 'gridstack';
+import { GridStack } from 'gridstack';
 import { BlockInstance, IHomepagePlugin, LayoutPriority } from '../types';
 import { Scheduler } from '../utils/Scheduler';
 import { Phase } from './phase';
@@ -116,7 +116,7 @@ export class ResponsiveColumnsManager {
     this.host.scheduler.cancelTimeout('sync');
     this.host.clearPendingResizes();
 
-    // No transition for a column change: restoreCanonicalLayout requests auto-height,
+    // No transition for a column change: projectLayout requests auto-height,
     // measured on the next frame, and a width still inside GridStack's 0.3 s
     // transition measures text at its old width (wider out of single column, so a
     // too-short card is saved).
@@ -131,11 +131,7 @@ export class ResponsiveColumnsManager {
       // block's w to the new column count and repack.
       gridStack.column(next, 'none');
 
-      if (next === this.host.canonicalColumns) {
-        this.restoreCanonicalLayout(gridStack, next);
-      } else {
-        this.packForNarrowLayout(gridStack, next);
-      }
+      this.projectLayout(gridStack, next);
     } finally {
       // Commit the new geometry while no transition applies, then animate again.
       // GridStack happens to read computed style in _updateContainerHeight
@@ -146,58 +142,38 @@ export class ResponsiveColumnsManager {
     }
   }
 
-  /**
-   * Returning to the user's canonical column count: restore saved x/y/w exactly.
-   * The responsive-narrowing transform is lossy (multiple source positions map to the
-   * same packed output), so we read from the persisted layout instead of inverting it.
-   */
-  private restoreCanonicalLayout(gridStack: GridStack, next: number): void {
-    const saved = this.host.plugin.activeBlocks();
-    const lookup = new Map(saved.map(b => [b.id, b]));
-    const autoHeightItems: Array<{ gsEl: HTMLElement; b: BlockInstance }> = [];
-    gridStack.batchUpdate();
-    for (const gsEl of gridStack.getGridItems()) {
-      const id = gsEl.getAttribute('gs-id');
-      const b = id ? lookup.get(id) : undefined;
-      if (!b) continue;
-      const isAuto = this.host.shouldAutoHeight(b);
-      gridStack.update(gsEl as HTMLElement, {
-        x: b.x, y: b.y, w: Math.min(b.w, next),
-        ...(isAuto ? {} : { h: viewModeHeight(b) }),
-        maxW: next,
-      });
-      if (isAuto) autoHeightItems.push({ gsEl: gsEl as HTMLElement, b });
+  private projectLayout(gridStack: GridStack, next: number): void {
+    // column() already changed the nodes. Only their measured heights survive a
+    // breakpoint; using transient x/y/w would make 3 → 1 → 2 differ from 3 → 2.
+    const elements = new Map(gridStack.getGridItems().map(el => [el.getAttribute('gs-id'), el]));
+    const nodeItems = [];
+    for (const block of this.host.plugin.activeBlocks()) {
+      const el = elements.get(block.id);
+      if (!el) continue;
+      const auto = this.host.shouldAutoHeight(block);
+      const h = auto ? el.gridstackNode?.h ?? viewModeHeight(block) : viewModeHeight(block);
+      nodeItems.push({ el, block, auto, x: block.x, y: block.y, w: Math.min(block.w, next), h });
     }
-    gridStack.batchUpdate(false);
-    for (const { gsEl, b } of autoHeightItems) this.host.requestAutoHeight(gsEl, b);
-  }
-
-  /** Narrowing: clamp widths, greedy-pack into the new column count, reorder DOM for flex mode. */
-  private packForNarrowLayout(gridStack: GridStack, next: number): void {
-    const nodeItems: { el: HTMLElement; x: number; y: number; w: number; h: number }[] = [];
-    for (const gsEl of gridStack.getGridItems()) {
-      const node = (gsEl as HTMLElement & { gridstackNode?: GridStackNode }).gridstackNode;
-      if (!node) continue;
-      const w = Math.min(node.w ?? 1, next);
-      const x = Math.min(node.x ?? 0, Math.max(0, next - w));
-      nodeItems.push({ el: gsEl as HTMLElement, x, y: node.y ?? 0, w, h: node.h ?? 1 });
+    const narrow = next !== this.host.canonicalColumns;
+    if (narrow || this.host.plugin.layout.compactLayout) {
+      this.host.packRows(nodeItems, next, this.host.plugin.activeLayoutPriority(), narrow);
     }
-    this.host.packRows(nodeItems, next, this.host.plugin.activeLayoutPriority(), true);
 
     gridStack.batchUpdate();
-    for (const item of nodeItems) {
-      gridStack.update(item.el, { w: item.w, x: item.x, y: item.y, maxW: next });
+    try {
+      for (const { el, x, y, w, h } of nodeItems) {
+        gridStack.update(el, { x, y, w, h, maxW: next });
+      }
+    } finally {
+      gridStack.batchUpdate(false);
     }
-    gridStack.batchUpdate(false);
 
     // apply() cancelled the measurements queued before the column change (render
     // queues one per auto-height block). Ask again at the new width; one column
     // is sized by CSS and needs none (N23).
     if (next > 1) {
-      const saved = new Map(this.host.plugin.activeBlocks().map(b => [b.id, b]));
-      for (const item of nodeItems) {
-        const b = saved.get(item.el.getAttribute('gs-id') ?? '');
-        if (b && this.host.shouldAutoHeight(b)) this.host.requestAutoHeight(item.el, b);
+      for (const { el, block, auto } of nodeItems) {
+        if (auto) this.host.requestAutoHeight(el, block);
       }
     }
 

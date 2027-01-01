@@ -43,6 +43,14 @@ function renderKeyField(draft: Record<string, unknown>): HTMLInputElement {
   return body.querySelector('input[type="password"]') as HTMLInputElement;
 }
 
+function changeProvider(body: HTMLElement, value: string): void {
+  const provider = [...body.querySelectorAll('.setting-item')]
+    .find(el => el.querySelector('.setting-item-name')?.textContent === 'Transcription provider')!
+    .querySelector('select') as HTMLSelectElement;
+  provider.value = value;
+  provider.dispatchEvent(new Event('change'));
+}
+
 describe('VoiceDictationBlock API key setting', () => {
   it('shows an empty field for a key saved on another device, and keeps that key when left empty (RF-S1)', () => {
     const draft: Record<string, unknown> = { provider: 'whisper', apiKey: CIPHERTEXT };
@@ -62,20 +70,30 @@ describe('VoiceDictationBlock API key setting', () => {
     expect(draft.apiKey).toBe('sk-new-key');
   });
 
+  it('restores a readable legacy key only when returning to its original service', () => {
+    const draft: Record<string, unknown> = { apiKey: 'sk-readable' };
+    const body = document.body.createDiv();
+    makeBlock({}).renderContentSettings(body, draft);
+    changeProvider(body, 'gemini');
+    expect(body.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe('');
+    changeProvider(body, 'whisper');
+    expect(body.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe('sk-readable');
+  });
+
   it('keeps a key saved on another device after typing, switching provider and clearing the field (M56)', () => {
     const draft: Record<string, unknown> = { provider: 'whisper', apiKey: CIPHERTEXT };
     const body = document.body.createDiv();
     makeBlock({}).renderContentSettings(body, draft);
     typeInto(body.querySelector('input[type="password"]') as HTMLInputElement, 'sk-typo');
-    const provider = [...body.querySelectorAll('.setting-item')]
-      .find(el => el.querySelector('.setting-item-name')?.textContent === 'Transcription provider')!
-      .querySelector('select') as HTMLSelectElement;
-    provider.value = 'gemini';
-    provider.dispatchEvent(new Event('change')); // re-renders the settings
+    changeProvider(body, 'gemini');
 
     typeInto(body.querySelector('input[type="password"]') as HTMLInputElement, '');
 
     expect(draft.apiKey).toBe(CIPHERTEXT);
+    expect(draft.apiKeyProvider).toBe('whisper');
+    const el = document.body.createDiv();
+    makeBlock({ ...draft, apiKey: 'decrypted-on-original-device' }).render(el);
+    expect(el.querySelector<HTMLButtonElement>('.voice-mic')?.disabled).toBe(true);
   });
 
   it('still clears a key this device can read when the field is emptied', () => {
@@ -351,8 +369,50 @@ describe('VoiceDictationBlock transcription and saving', () => {
       await vi.waitFor(() => { expect(el.dataset.voiceState).not.toBe('transcribing'); }, { timeout: 3000, interval: 5 });
       await settle();
     };
-    return { ...v, el, mic, record, stop, block };
+    return { ...v, el, mic, record, stop, block, instance };
   }
+
+  it.each([['whisper', 'gemini'], ['gemini', 'whisper']])(
+    'requires a fresh key when switching from %s to %s',
+    async (from, to) => {
+      const draft = { provider: from, apiKey: 'original-key' };
+      const body = document.body.createDiv();
+      makeBlock({}).renderContentSettings(body, draft);
+      changeProvider(body, to);
+      const key = body.querySelector<HTMLInputElement>('input[type="password"]')!;
+      expect(key.value).toBe('');
+      const disabled = mountWithVault(draft);
+      expect(disabled.mic.disabled).toBe(true);
+      disabled.mic.click();
+      expect(requestUrlMock.calls).toHaveLength(0);
+      disabled.block.unload();
+
+      typeInto(key, 'new-key');
+      requestUrlMock.handler = async () => ({ status: 200, text: '', json: {
+        text: 'hello', candidates: [{ content: { parts: [{ text: 'hello' }] } }],
+      } });
+      const active = mountWithVault(draft);
+      await active.record();
+      await active.stop();
+      expect(requestUrlMock.calls).toHaveLength(1);
+      const request = requestUrlMock.calls[0];
+      expect(new URL(request.url).hostname).toBe(to === 'gemini' ? 'generativelanguage.googleapis.com' : 'api.openai.com');
+      expect(request.headers).toMatchObject(to === 'gemini'
+        ? { 'x-goog-api-key': 'new-key' } : { Authorization: 'Bearer new-key' });
+      active.block.unload();
+    },
+  );
+
+  it('keeps the approved provider and key together if settings change during recording', async () => {
+    requestUrlMock.handler = async () => ({ status: 200, text: '', json: { text: 'hello' } });
+    const b = mountWithVault({ provider: 'whisper', apiKeyProvider: 'whisper' });
+    await b.record();
+    Object.assign(b.instance.config, { provider: 'gemini', apiKeyProvider: 'gemini', apiKey: 'changed' });
+    await b.stop();
+    expect(requestUrlMock.calls).toHaveLength(1);
+    expect(new URL(requestUrlMock.calls[0].url).hostname).toBe('api.openai.com');
+    expect(requestUrlMock.calls[0].headers).toMatchObject({ Authorization: 'Bearer sk-key' });
+  });
 
   it('sends the current default model, gpt-transcribe (M15)', async () => {
     requestUrlMock.handler = async () => ({ status: 200, text: '', json: { text: 'hello' } });
@@ -383,6 +443,99 @@ describe('VoiceDictationBlock transcription and saving', () => {
     expect(b.binaries[0]).toMatch(/^Voice\/.+\.webm$/);
     const note = Object.values(b.created)[0];
     expect(note).toContain(`![[${b.binaries[0].split('/').pop()}]]`);
+  });
+
+  it('finishes a confirmed transcription after the view closes without updating the detached UI', async () => {
+    let answer!: (result: { status: number; text: string; json: unknown }) => void;
+    requestUrlMock.handler = () => new Promise(resolve => { answer = resolve; });
+    const b = mountWithVault({});
+    await b.record();
+    b.mic.click();
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    b.block.unload();
+    b.el.remove();
+    answer({ status: 200, text: '', json: { text: 'recorded before closing' } });
+
+    await vi.waitFor(() => expect(Object.values(b.created)).toEqual(['recorded before closing']));
+    expect(b.el.dataset.voiceState).toBe('transcribing');
+    expect(b.binaries).toEqual([]);
+  });
+
+  it('accepts the final audio events queued by Stop before unload', async () => {
+    requestUrlMock.handler = async () => ({ status: 200, text: '', json: { text: 'last words' } });
+    const b = mountWithVault({});
+    await b.record();
+    const recorder = FakeRecorder.instances[0];
+    vi.spyOn(recorder, 'stop').mockImplementation(() => { recorder.state = 'inactive'; });
+    b.mic.click();
+    b.block.unload();
+    b.el.remove();
+    recorder.ondataavailable?.({ data: new Blob(['final chunk']) });
+    recorder.onstop?.();
+
+    await vi.waitFor(() => expect(Object.values(b.created)).toEqual(['last words']));
+    expect(requestUrlMock.calls).toHaveLength(1);
+  });
+
+  it('does not upload a recording closed without Stop', async () => {
+    const b = mountWithVault({});
+    await b.record();
+    b.block.unload();
+    await settle();
+    expect(FakeRecorder.instances[0].state).toBe('inactive');
+    expect(requestUrlMock.calls).toHaveLength(0);
+    expect(b.binaries).toEqual([]);
+  });
+
+  it('recovers the transcript and audio if creating the note fails', async () => {
+    requestUrlMock.handler = async () => ({ status: 200, text: '', json: { text: 'words to keep' } });
+    const b = mountWithVault({ folder: 'Locked' }, ['Locked']);
+    vi.spyOn(b.vault, 'create').mockRejectedValueOnce(new Error('Folder read-only'));
+    await b.record();
+    await b.stop();
+
+    expect(b.binaries).toHaveLength(1);
+    expect(Object.keys(b.created)[0]).not.toMatch(/^Locked\//);
+    expect(Object.values(b.created)[0]).toContain('words to keep');
+    expect(Object.values(b.created)[0]).toContain(`![[${b.binaries[0]}]]`);
+    expect(Notice.messages.some(m => m.includes(b.binaries[0]))).toBe(true);
+  });
+
+  it('names the recovered audio even when no markdown note can be created', async () => {
+    requestUrlMock.handler = async () => ({ status: 200, text: '', json: { text: 'words to keep' } });
+    const b = mountWithVault({});
+    vi.spyOn(b.vault, 'create').mockRejectedValue(new Error('Cannot create note'));
+    await b.record();
+    await b.stop();
+
+    expect(Object.keys(b.created)).toHaveLength(0);
+    expect(b.binaries).toHaveLength(1);
+    expect(Notice.messages.some(m => m.includes(b.binaries[0]))).toBe(true);
+  });
+
+  it('can recover the transcript at the root even when attachments are unavailable', async () => {
+    requestUrlMock.handler = async () => ({ status: 200, text: '', json: { text: 'keep only text' } });
+    const b = mountWithVault({ folder: 'Locked' }, ['Locked']);
+    vi.spyOn(b.vault, 'create').mockRejectedValueOnce(new Error('Folder read-only'));
+    vi.spyOn(b.vault, 'createBinary').mockRejectedValue(new Error('No attachments'));
+    await b.record();
+    await b.stop();
+
+    expect(Object.values(b.created)).toEqual(['keep only text']);
+    expect(Notice.messages.some(m => m.includes(Object.keys(b.created)[0]))).toBe(true);
+  });
+
+  it('reports the loss when the vault rejects every write', async () => {
+    requestUrlMock.handler = async () => ({ status: 200, text: '', json: { text: 'private' } });
+    const b = mountWithVault({});
+    vi.spyOn(b.vault, 'create').mockRejectedValue(new Error('Cannot create note'));
+    vi.spyOn(b.vault, 'createBinary').mockRejectedValue(new Error('No attachments'));
+    await b.record();
+    await b.stop();
+
+    expect(Notice.messages.some(m => m.includes('Could not save the recording'))).toBe(true);
+    expect(Notice.messages.join('')).not.toContain('private');
+    expect(b.el.dataset.voiceState).toBe('idle');
   });
 
   it('keeps the recording and says why when Gemini returns no text (M63)', async () => {

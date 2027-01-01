@@ -61,6 +61,20 @@ describe('BaseBlock.renderHeader', () => {
 describe('BaseBlock.scheduleRender failures (N10)', () => {
   const wait = () => new Promise(resolve => setTimeout(resolve, 5));
 
+  it('does not overwrite the container when a refresh fails after unload', async () => {
+    const block = make();
+    block.load();
+    block.mount(el);
+    let fail!: (e: Error) => void;
+    block.refresh(() => new Promise<void>((_, reject) => { fail = reject; }));
+    await wait();
+    block.unload();
+    fail(new Error('late failure'));
+    await wait();
+
+    expect(el.querySelector('.block-error-hint')).toBeNull();
+  });
+
   it('shows an error hint when an async re-render fails after emptying the block', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const block = make();

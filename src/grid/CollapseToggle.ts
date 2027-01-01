@@ -11,6 +11,8 @@ export interface CollapseToggleHost {
   readonly editMode: boolean;
   readonly gridStack: GridStack | null;
   readonly plugin: IHomepagePlugin;
+  shouldAutoHeight(instance: BlockInstance): boolean;
+  requestAutoHeight(gsEl: HTMLElement, instance: BlockInstance): void;
   buildLayoutUpdate(blocks: BlockInstance[], extra?: { columns?: number }): LayoutConfig;
 }
 
@@ -81,12 +83,15 @@ export function attachCollapseToggle(
     } else {
       // Restore the saved expanded height
       const currentBlock = host.plugin.activeBlocks().find(b => b.id === instance.id);
-      const stored = currentBlock?._expandedH;
-      const origH = typeof stored === 'number' && stored >= 1 ? stored : instance.h;
+      if (!currentBlock) return;
+      const stored = currentBlock._expandedH;
+      const origH = typeof stored === 'number' && stored >= 1 ? stored : currentBlock.h;
       if (host.gridStack) host.gridStack.update(gsEl, { h: origH });
-      newBlocks = host.plugin.activeBlocks().map(b =>
-        b.id === instance.id ? { ...b, collapsed: false, h: origH } : b,
-      );
+      // Automatic heights depend on content and width, both of which may have changed while folded.
+      const auto = host.shouldAutoHeight(currentBlock);
+      const expanded = { ...currentBlock, collapsed: false, h: auto ? currentBlock.h : origH };
+      if (auto) host.requestAutoHeight(gsEl, expanded);
+      newBlocks = host.plugin.activeBlocks().map(b => b.id === instance.id ? expanded : b);
     }
 
     void host.plugin.saveLayout(host.buildLayoutUpdate(newBlocks));

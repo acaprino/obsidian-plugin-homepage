@@ -56,6 +56,29 @@ async function fill(from: number, to: number): Promise<void> {
 }
 
 describe('imageCache (M96)', () => {
+  it.each(['destroy', 'invalidate'])('revokes a late thumbnail after %s and gives all callers a usable URL', async action => {
+    deferBlob = true;
+    const file = png('late.png');
+    const pending = [imageCache.get(app, file), imageCache.get(app, file)];
+    await Promise.resolve();
+    expect(blobCallback).not.toBeNull();
+    if (action === 'destroy') {
+      imageCache.destroy();
+      imageCache.reset();
+    } else {
+      imageCache.invalidate(file.path);
+    }
+
+    blobCallback?.(new Blob(['x']));
+    const entries = await Promise.all(pending);
+
+    expect(revoked).toEqual(['blob:1']);
+    expect(entries.map(e => e.thumbUrl)).toEqual(['app://late.png', 'app://late.png']);
+    expect(imageCache.getCached(file.path, 1)).toBeNull();
+    deferBlob = false;
+    expect((await imageCache.get(app, file)).thumbUrl).toBe('blob:2');
+  });
+
   it('revokes an evicted thumbnail that no gallery shows', async () => {
     const first = await imageCache.get(app, png('0.png'));
     await fill(1, 600); // 601 entries: one over the cap

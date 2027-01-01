@@ -1,4 +1,4 @@
-import { GridStack, GridStackNode } from 'gridstack';
+import { GridStack } from 'gridstack';
 import { BlockInstance, IHomepagePlugin, LayoutConfig, LayoutPriority } from '../types';
 import { Scheduler } from '../utils/Scheduler';
 import { Phase } from './phase';
@@ -38,7 +38,8 @@ function nodeShowsStoredHeight(b: BlockInstance, editMode: boolean): boolean {
  * live GridStack DOM, compares them to the persisted blocks, builds a new
  * layout via the host's buildLayoutUpdate, and emits it through onLayoutChange.
  *
- * Three responsibilities:
+ * Responsibilities:
+ *   - readGridPositions(): merge live geometry into saved blocks, also after removal
  *   - persist(): one-shot write, called from dragstop/resizestop/teardown
  *   - persistDebounced(): coalesces rapid auto-height resize saves into one write
  *   - repackGridNodes(): collision-free reflow after auto-height changes shrink
@@ -55,8 +56,16 @@ export class LayoutPersister {
 
   /** Read positions from GridStack, diff against the persisted layout, write if changed. */
   persist(): void {
-    const { gridStack, phase, plugin, effectiveColumns, canonicalColumns, editMode } = this.host;
-    if (!gridStack || phase !== Phase.Ready) return;
+    if (!this.host.gridStack || this.host.phase !== Phase.Ready) return;
+    const blocks = this.host.plugin.activeBlocks();
+    const updated = this.readGridPositions(blocks);
+    if (updated !== blocks) this.host.emitLayout(this.host.buildLayoutUpdate(updated));
+  }
+
+  /** Return the original array when no stored geometry changes. */
+  readGridPositions(blocks: BlockInstance[]): BlockInstance[] {
+    const { gridStack, effectiveColumns, editMode } = this.host;
+    if (!gridStack || !blocks.length) return blocks;
 
     // When responsive columns are active (effectiveColumns < canonicalColumns),
     // GridStack nodes hold transient positions adapted for the narrow viewport.
@@ -66,19 +75,19 @@ export class LayoutPersister {
     // edit mode always keeps effective == canonical (GridLayout.setEditMode and
     // ResponsiveColumnsManager.setup), so isResponsive is always false for manual
     // user interactions; this guard protects auto-height-driven persists in view mode.
-    const isResponsive = effectiveColumns !== canonicalColumns;
+    const isResponsive = this.isResponsive();
 
     // Fast path: when every block is auto-height and we are in responsive mode,
     // there is nothing to persist — skip the GridStack DOM traversal entirely.
-    if (isResponsive && plugin.activeBlocks().every(b => this.host.shouldAutoHeight(b))) {
-      return;
+    if (isResponsive && blocks.every(b => this.host.shouldAutoHeight(b))) {
+      return blocks;
     }
 
     const nodes = gridStack.getGridItems();
     const posMap = new Map<string, { x: number; y: number; w: number; h: number }>();
 
     for (const el of nodes) {
-      const node = (el as HTMLElement & { gridstackNode?: GridStackNode }).gridstackNode;
+      const node = el.gridstackNode;
       const id = el.getAttribute('gs-id');
       if (id && node) {
         const w = Math.min(node.w ?? 1, effectiveColumns);
@@ -97,7 +106,7 @@ export class LayoutPersister {
     // corrupt y-positions on next open), and a collapsed block's node shows a
     // display height. Other blocks persist all four fields.
     // In responsive mode, only h changes matter — x/y/w are transient.
-    const changed = plugin.activeBlocks().some(b => {
+    const changed = blocks.some(b => {
       const pos = posMap.get(b.id);
       if (!pos) return false;
       const keepH = this.host.shouldAutoHeight(b) || !nodeShowsStoredHeight(b, editMode);
@@ -105,9 +114,9 @@ export class LayoutPersister {
       if (keepH) return b.x !== pos.x || b.y !== pos.y || b.w !== pos.w;
       return b.x !== pos.x || b.y !== pos.y || b.w !== pos.w || b.h !== pos.h;
     });
-    if (!changed) return;
+    if (!changed) return blocks;
 
-    const newBlocks = plugin.activeBlocks().map(b => {
+    return blocks.map(b => {
       const pos = posMap.get(b.id);
       if (!pos) return b;
       const keepH = this.host.shouldAutoHeight(b) || !nodeShowsStoredHeight(b, editMode);
@@ -115,11 +124,11 @@ export class LayoutPersister {
         // Only persist height for blocks drawn at their stored height; x/y/w stay canonical.
         return keepH ? b : { ...b, h: pos.h };
       }
-      const update = keepH ? { x: pos.x, y: pos.y, w: pos.w } : pos;
-      return { ...b, ...update };
+      if (keepH) return { ...b, x: pos.x, y: pos.y, w: pos.w };
+      // Reopening a folded block restores _expandedH, so a resize must update both.
+      if (b.collapsed && b.h !== pos.h) return { ...b, ...pos, _expandedH: pos.h };
+      return { ...b, ...pos };
     });
-
-    this.host.emitLayout(this.host.buildLayoutUpdate(newBlocks));
   }
 
   /**
@@ -140,23 +149,20 @@ export class LayoutPersister {
 
   /**
    * Repack all GridStack nodes so blocks shift up to fill vertical gaps left
-   * by auto-height shrinks. Called from AutoHeightManager.runBatch after any
-   * measurement changes a row count.
+   * by auto-height shrinks. Runs inside AutoHeightManager's GridStack batch.
    */
   repackGridNodes(packRows: <T extends { x?: number; y?: number; w?: number; h?: number }>(items: T[], columns: number, priority: LayoutPriority) => void): void {
     const { gridStack, plugin, effectiveColumns } = this.host;
     if (!gridStack) return;
-    const nodeItems: { el: HTMLElement; x: number; y: number; w: number; h: number }[] = [];
+    const nodeItems = [];
     for (const gsEl of gridStack.getGridItems()) {
-      const node = (gsEl as HTMLElement & { gridstackNode?: GridStackNode }).gridstackNode;
+      const node = gsEl.gridstackNode;
       if (!node) continue;
-      nodeItems.push({ el: gsEl as HTMLElement, x: node.x ?? 0, y: node.y ?? 0, w: node.w ?? 1, h: node.h ?? 1 });
+      nodeItems.push({ el: gsEl, x: node.x ?? 0, y: node.y ?? 0, w: node.w ?? 1, h: node.h ?? 1 });
     }
     packRows(nodeItems, effectiveColumns, plugin.activeLayoutPriority());
-    gridStack.batchUpdate();
     for (const item of nodeItems) {
-      gridStack.update(item.el, { y: item.y });
+      if (item.el.gridstackNode?.y !== item.y) gridStack.update(item.el, { y: item.y });
     }
-    gridStack.batchUpdate(false);
   }
 }

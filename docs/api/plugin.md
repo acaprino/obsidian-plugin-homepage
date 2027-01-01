@@ -86,7 +86,7 @@ flowchart LR
 |---|---|---|---|
 | `app` | `App` | The Obsidian app. | Inherited from `Plugin` |
 | `layout` | `LayoutConfig` | The in-memory layout, and the authority on ordering. It holds a plaintext `apiKey` wherever this device could decrypt it (§7.4). It is writable: `saveLayout` assigns it synchronously, and `HomepageView`'s `onLayoutChange` (`src/HomepageView.ts:37`) and edit-mode Discard (`src/EditToolbar.ts:119`) also assign it directly before they save. `onExternalSettingsChange` assigns it without a save (§3.6). | `src/main.ts:231`, initialised to `getDefaultLayout()` until `onload` replaces it |
-| `saveLayout` | `(layout: LayoutConfig) => Promise<void>` | §2.2 | `src/main.ts:459-496` |
+| `saveLayout` | `(layout: LayoutConfig) => Promise<LayoutSaveResult>` | §2.2 | `src/main.ts:459-496` |
 | `saveActiveBlocks` | `(blocks: BlockInstance[]) => Promise<void>` | Puts `blocks` into `mobileBlocks` when `isMobileActive()`, otherwise into `blocks`, then calls `saveLayout`. | `src/main.ts:596-601` |
 | `updateBlockConfig` | `(id: string, patch: Record<string, unknown>) => Promise<void>` | §2.3 | `src/main.ts:610-634` |
 | `isMobileActive` | `() => boolean` | `Platform.isMobile && layout.responsiveMode === 'separate'` | `src/main.ts:404-406` |
@@ -115,12 +115,12 @@ Grid and toolbar code reads through the layout accessors. Startup sites in `main
 2. Appends one job to the private promise chain `savePromise` (`src/main.ts:464-494`). Jobs run strictly in call order. Each job writes the `layout` argument it was given, not `this.layout` at run time, so the layout of the last call is what ends up on disk.
 3. The job runs these steps:
    1. Consults `dataGuard.allowWrite()`. When that call produced a backup, it shows a 12 s Notice: "the original data.json was saved as `<file>`; saving resumes". When the write is not allowed, the job returns without writing.
-   2. Builds the copy to write with `persistableLayout(layout, readPriorLayout)` (§7.4).
+   2. Builds the copy to write with `persistableLayout(layout, readPriorLayout, onKeyNotSaved)` (§7.4).
    3. Passes it through `toStoredLayout` (§7.1), which puts the data of a newer plugin version (`layout.preserved`) back where that version reads it, and drops the `preserved` key itself.
    4. Calls `this.saveData(stored)`, then stores `JSON.stringify(stored)` in the private `lastWrittenJson`, which `onExternalSettingsChange` compares to recognize this device's own write (`src/main.ts:476-478`).
-4. The promise resolves once its own job settles, and **it never rejects**. The chain's rejection handler logs `[Homepage Blocks] Failed to save layout: <message>`, with the message only, and shows an 8 s Notice once until the next successful save (`src/main.ts:480-493`). A write held back by the guard counts as a success. Callers cannot detect a failed write from the promise.
+4. The promise resolves to `saved`, `blocked` (guard refused the write), `failed` (read or write failed), or `key-not-saved` (layout written but a replacement key could not be encrypted). A failed job logs only the error name and shows an 8 s Notice once until a successful save. Later jobs continue.
 
-`readPriorLayout()` (`src/main.ts:582-589`, private) returns the raw result of `loadData()`, unvalidated. It returns `null` when that result is not a plain object or when the read throws. Its only use is the refuse-to-downgrade lookup in `encryptApiKeys`.
+The private `readPriorLayout()` gets the previous file for `encryptApiKeys`. A missing file returns `null`. If reading throws or the result has an invalid top-level shape, the save fails before replacing the file.
 
 ```mermaid
 flowchart TD
@@ -132,12 +132,14 @@ flowchart TD
   M --> E{"non-empty plaintext apiKey<br/>still in blocks or mobileBlocks?"}
   E -- "no" --> F["saveData(toStoredLayout(layout))"]
   E -- "yes" --> G["readPriorLayout()"]
-  G --> H["encryptApiKeys(layout, prior)"]
+  G --> H["encryptApiKeys(layout, prior, onKeyNotSaved)"]
+  G -.->|read failed| ERR
   H --> F2["saveData(toStoredLayout(encrypted copy))"]
   F --> LW["lastWrittenJson = JSON of the written copy"]
   F2 --> LW
   LW --> OK["saveErrorNotified = false"]
-  S --> OK
+  S --> BLOCKED["blocked"]
+  OK --> RESULT["saved or key-not-saved"]
   F -.->|rejects| ERR["console.error and one Notice"]
   F2 -.->|rejects| ERR
 ```
@@ -153,7 +155,7 @@ flowchart TD
 
 The contract is in the doc comment at `src/types.ts:124-133`. The implementation does the following:
 
-1. Awaits `savePromise`, so every save queued before this call lands first (`src/main.ts:612-617`). The `try/catch` around that await is defensive only, because the chain never rejects.
+1. Awaits `savePromise` so every save queued before this call settles first.
 2. Reads `activeBlocks()` at that moment. The read includes any `saveLayout` called in the meantime, since those assign `layout` synchronously.
 3. If `id` is not in the **active** platform array, it logs `[Homepage Blocks] updateBlockConfig: block <id> no longer exists; config patch dropped` and resolves without saving (`src/main.ts:618-625`). A block that sits in the inactive platform array counts as missing.
 4. Otherwise it builds a new block with `config: { ...b.config, ...patch }`. The merge is shallow: a nested object or array in the patch replaces the whole value. Other blocks keep their identity.
@@ -182,7 +184,7 @@ The callers are `src/blocks/StaticTextBlock.ts:136` and `src/blocks/EmbeddedNote
 | `homepageViews` | `private (): HomepageView[]` | Every open `HomepageView` (`src/main.ts:531-535`) |
 | `dataFilePath` | `private (): string` | `normalizePath(dir + '/data.json')` (`src/main.ts:522-525`) |
 | `readPriorLayout` | `private (): Promise<LayoutConfig \| null>` | §2.2 |
-| `savePromise`, `saveErrorNotified`, `dataGuard`, `lastWrittenJson` | private fields | `src/main.ts:453-457, 528` |
+| `savePromise`, `layoutSeq`, `saveErrorNotified`, `keySaveErrorNotified`, `dataGuard`, `lastWrittenJson` | private fields | `src/main.ts:453-457, 528` |
 | `registerBlocks` | module export, `(): void` | §3.5 |
 | `commandTarget` | module export, `<V extends { isEditing(): boolean }>(views: V[], active: V \| null, forAdd: boolean) => V \| null` | §5 (`src/main.ts:219-223`) |
 | `homepageCommand` | module export, `<V>(target: () => V \| null, run: (view: V) => void) => (checking: boolean) => boolean` | §5 (`src/main.ts:229-236`) |
@@ -298,12 +300,12 @@ Each factory's `defaultConfig` is listed in [blocks.md](../blocks.md).
 **`followRename(oldPath, newPath)`** (`src/main.ts:503-519`) maps every block of `blocks` and `mobileBlocks` through `followRenameInBlock(b, oldPath, newPath, resolves)` (§7.13), with `resolves(name)` true when `metadataCache.getFirstLinkpathDest(name, '')` finds a note (`src/main.ts:504-506`). It updates every path the block's config names for a renamed file **or folder**, with new block and config objects, and returns an unconcerned block as the same object. It first rewrites the Discard snapshot of every open edit session (`HomepageView.mapEditSnapshot`), so a Discard restores the new paths too. It saves only when a block changed, and then reloads every open homepage view that is not being edited (`view.reload()`, `src/main.ts:513-518`): a mounted block reads its render-time `instance.config`, so without the redraw a Gallery, Quick links, Voice notes, Recent files, Button grid or Bookmarks block kept the old path. A view in edit mode draws placeholders and keeps its rewritten snapshot. Because it does not depend on a mounted block, a rename is followed in edit mode and with no homepage open. The vault `rename` listener that calls it is registered in `onload` before any block (`src/main.ts:265`). Before M55 and M22 only the Embedded note `filePath` was followed: a renamed folder left Gallery, Quick links and Voice notes "not found", and a click on a typed note link created an empty note at the old path.
 
 **`onExternalSettingsChange()`** (`src/main.ts:541-573`) is the `Plugin` hook Obsidian calls when `data.json` changes on disk from outside, typically through a sync client. It works like this:
-1. It awaits `savePromise`, notes `saveSeq` (every `saveLayout` call increments it), then calls `loadData()` (`:547-549`).
+1. Increment `layoutSeq` before awaiting the save queue. Every local save and every newer external notification invalidates this read. Check the sequence after each await, including recovery and decryption.
 2. `null` (the file was deleted) returns: the next save writes the file again (`:550`).
 3. A value whose `JSON.stringify` equals `lastWrittenJson` is this device's own last save and returns (`:551`). `undefined` (an unreadable file) skips this test. `lastWrittenJson` is the stored form, preserved data included (§2.2), so the comparison still holds when the file carries data of a newer version.
 4. `loadLayoutWithRecovery(raw, dataFilePath(), adapter)` runs as at load (§7.2). On a problem it sets `dataGuard` from the result, logs `[Homepage Blocks] data.json changed on disk but holds no usable layout; the loaded layout was kept`, shows a 12 s Notice that names the backup when there is one, and returns (`:552-559`). Unlike `onload`, it shows no `newerVersionMessage`.
-5. When any homepage view is in edit mode, it shows a 10 s Notice, "the layout changed on another device. Leaving edit mode keeps the layout shown here.", and returns (`:560-564`).
-6. It runs `decryptApiKeys` on the loaded layout (`:565`). If `saveSeq` changed meanwhile, a local save ran during the read; that write lands after the synced file and wins, so it returns without loading (`:569`).
+5. Decrypt the loaded layout. A stale result cannot replace the current one. A rejected file read keeps the current layout and shows a Notice.
+6. Recheck edit sessions after decryption. An open session keeps its local layout and receives a Notice. Otherwise clear `lastWrittenJson` and adopt the new guard so a later restoration of an older local write is accepted.
 7. Otherwise it cancels each view's queued position save (`HomepageView.cancelPendingPersist`), assigns the result to `this.layout` without saving, shows the load-time Notice when the key store was transiently unavailable, announces unreadable keys as `onload` does, and awaits `view.reload(true)` on every homepage view (`:571-577`). `reload(true)` makes the new grid hold back the positions it derives in view mode until the next edit-mode switch (`GridLayout.holdDerivedPersist`, [grid.md](grid.md)), so two devices with different pane widths do not keep rewriting each other's file.
 
 The sequence is drawn in [flows.md](../flows.md) §12.
@@ -393,7 +395,7 @@ Every control writes through `saveLayout({ ...plugin.layout, …patch })`, direc
 | Layout | Responsive mode (dropdown) | `responsiveMode` | always | `applyLayoutChange` (ends edit sessions, reloads open homepages), then `display()` |
 | Desktop layout (only when `separate`) | Default columns (2–5) | `columns` | always | `applyLayoutChange`. Stored `x`/`w` are not re-clamped; render clamps `w`, and `validateBlocks` clamps both at the next load. |
 | Mobile layout | Mobile columns (1–3) | `mobileColumns` | `separate` | `applyLayoutChange` |
-| | Copy desktop layout to mobile (button) | `mobileBlocks`, after the confirmation "Replace the mobile layout?" | `separate` | Reloads open homepages and flashes "Copied!" |
+| | Copy desktop layout to mobile (button) | `mobileBlocks`, after the confirmation "Replace the mobile layout?" | `separate` | Reloads after success and flashes "Copied!". A failed or blocked write shows "Copy failed". |
 | | Mobile blocks (info row) | none | `separate` | none |
 | Display | Show scrollbar (toggle) | `showScrollbar` | always | Toggles `homepage-no-scrollbar` on each view's `contentEl` |
 | | Compact layout (toggle) | `compactLayout` | always | `applyLayoutChange` |
@@ -412,17 +414,17 @@ Notes on export and import:
 - **Export** (`src/settings/HomepageSettingTab.ts:384-412`):
   1. Without `navigator.clipboard.writeText`, it flashes "Clipboard unavailable".
   2. It calls `structuredClone(plugin.layout)`, which is the in-memory, plaintext layout, and deletes `preserved`, the data of a newer version (`:395-396`): an import drops it anyway.
-  3. It deletes `config.apiKey` and `config.customCss` from every block in both arrays.
+  3. It deletes `config.apiKey`, `config.apiKeyProvider` and `config.customCss` from every block in both arrays.
   4. It writes `JSON.stringify(…, null, 2)` to the clipboard and flashes "Copied!", or "Copy failed" on an error.
 
   The export carries every startup and display setting.
 - **Import** (`src/settings/HomepageSettingTab.ts:414-471`). Each step names its own failure:
   1. Without `readText`, or when reading the clipboard throws, it flashes "Clipboard unavailable" (`:419-431`).
   2. It runs `JSON.parse`. On a throw it flashes "Invalid JSON" (`:432-438`).
-  3. It calls `validateLayout(parsed, () => corrupt = true)`, and a corrupt result flashes "Not a layout" (`:439-447`). `onBlocksDropped` is not passed, so invalid blocks and blocks past `MAX_BLOCKS` are dropped without any report. A clipboard that holds `null` or `{}` passes validation and offers the **default layout**.
+  3. Require a JSON object with at least one of `blocks` and `mobileBlocks`. Each supplied array must be valid at the top level. Other input shows "Not a layout". `validateLayout` reports invalid, conflicting and excess blocks, and the summary also counts unsupported types.
   4. It runs `sanitizeImportedLayout` (§7.5), which also clamps numeric settings to `CONFIG_RANGES` and drops `preserved`: blocks of unknown types and unknown top-level fields are not imported.
-  5. It builds the summary `"<n> block(s): <unique types>"`, where n counts **desktop blocks only**. It adds " · stripped N unsafe / unknown field(s)" when fields were stripped. It adds " · your saved API key will be removed" when any current block in either array has a non-empty `apiKey`, a foreign ciphertext included.
-  6. It opens `ConfirmImportModal(app, summary, findActiveContent(safe), onChoice)`. On a choice it calls `finishEditSessions()`, saves `safe` ("Import all") or `withoutActiveContent(safe)` ("Import without content"), reloads the homepages and flashes "Imported!" (`:463-468`).
+  5. The confirmation lists desktop and mobile counts, block types, skipped blocks, stripped fields and whether the current API key will be removed.
+  6. `ConfirmImportModal` offers all content or `withoutActiveContent(safe)` when applicable. The selected import ends open edit sessions. `replaceLayout` reloads the views after a successful write. A blocked or failed import shows "Import failed" and restores the previous layout unless a newer edit superseded it. Reset and Copy to mobile follow the same rollback rule.
 
   The import replaces the whole `LayoutConfig`, startup and display settings included, and keeps the imported block ids. The current layout's `preserved` data is not kept.
 - **`ConfirmImportModal`** (`src/modals/ConfirmImportModal.ts:12-55`) has the heading "Import layout?" and the text "This replaces your current layout with the imported one (`<summary>`). This can't be undone." When the import brings active content (§7.5) it lists each value as **title (key)**: excerpt, and offers "Import all" (warning style), "Import without content" and "Cancel"; otherwise "Import" and "Cancel". A choice calls `onChoice` and closes the modal; a rejection of an async `onChoice` is logged as `[Homepage Blocks] Import failed:` with the message only (`:47-52`).
@@ -432,7 +434,7 @@ Notes on export and import:
 - **Copy desktop layout to mobile** (`src/settings/HomepageSettingTab.ts:279-300`), once confirmed, calls `finishEditSessions()`, then saves `{ ...dropPreserved(layout, 'mobileBlocks'), mobileBlocks }` (§7.6), so the preserved mobile blocks of a newer version go with the mobile layout they belonged to. `fitBlocksToColumns(layout.blocks, mobileColumns, newId)` (§7.6) builds each mobile block this way:
   - `id` is re-minted with `newId()`.
   - `w` becomes `min(w, mobileColumns)`, and `x` and `y` come from packing the copies, so no two share a cell.
-  - `config.apiKey` becomes `''` when present.
+  - Each copy drops `config.apiKey` and `config.apiKeyProvider`.
   - `h`, `collapsed`, `_expandedH` and the rest of `config`, `customCss` included, are copied unchanged.
 
 ---
@@ -478,7 +480,7 @@ It then resolves each field:
 | `blocks` | `validateBlocks(r.blocks, columns, defaults.blocks, count)` | A missing or non-array value gives the **8 demo blocks** |
 | `mobileBlocks` | `validateBlocks(r.mobileBlocks, mobileColumns, [], count)` | `[]` |
 
-- Dropped-block counts from both arrays (invalid blocks and blocks past `MAX_BLOCKS`) are summed and reported once, through `onBlocksDropped` (`src/validation.ts:432-437`).
+- Dropped-block counts from both arrays (invalid blocks, conflicting IDs and blocks past `MAX_BLOCKS`) are summed and reported once, through `onBlocksDropped` (`src/validation.ts:432-437`).
 - The returned literal names the 21 `LayoutConfig` fields (`:435-442`). Legacy `hideScrollbar` is dropped. Any other top-level key goes to `preserved.fields`, and each array's well-formed blocks of unknown types to `preserved.blocks` / `preserved.mobileBlocks`; `preserved` is set only when one of them is non-empty (`:447-449`). `readPreserved` (`:461-474`) collects the fields, those outside `KNOWN_LAYOUT_KEYS` (the template's keys, `hideScrollbar` and `preserved`, `:454`), and reads back the `preserved` of an in-memory layout, which keeps the contract above. These are blocks and fields a newer plugin version wrote: they are not drawn, and `toStoredLayout` writes them back on every save (M58; [data model](../data-model.md) §2.5).
 
 **`validateBlocks`** (`src/validation.ts:264-329`) runs these steps in order:
@@ -487,7 +489,7 @@ It then resolves each field:
 3. `migrateBlockInstance` runs on every remaining entry.
 4. Entries are filtered with `isValidBlockInstance`.
 5. The result is capped at `MAX_BLOCKS`. `onInvalidDropped(count)` fires with the invalid entries plus the blocks past the cap, when there are any (`:284-286`, M8).
-6. Ids are de-duplicated, and the first occurrence wins. This is not reported.
+6. For each ID keep the first valid block, giving known types priority. Identical copies are ignored. Conflicting copies count as dropped blocks so the original file is backed up before rewriting.
 7. Positions are clamped: `w = min(w, columns)` and `x = min(x, max(0, columns - w))`. **Only `x` and `w` are clamped.** `y` and `h` have no upper bound, and nothing enforces integers.
 8. Each block is rebuilt from `id`, `type`, `x`, `y`, `w`, `h` and `config`. `collapsed` is kept only when it is `true`; `_expandedH` only when it is a finite number ≥ 1, and then rounded. Every other top-level block field is dropped (`src/validation.ts:312-328`).
 
@@ -510,7 +512,7 @@ It then resolves each field:
 | 4 | `_transparent: true` sets `_showBorder` and `_showBackground` to `false` where they are unset, then `_transparent` is deleted. `_transparent: false` stays. |
 | 5 | `_hideTitle`, `_hideBorder`, `_hideBackground` and `_hideHeaderAccent`: a value of `true` sets the matching `_showX: false` when that key is unset. The `_hideX` key is always deleted. |
 | 6 | On `quotes-list`, `hideAccentBar: true` becomes `showAccentBar: false` when unset. `hideAccentBar` is deleted. |
-| 7 | On `voice-dictation`, a string `whisperApiKey` becomes `apiKey` when `apiKey` is falsy, and a string `whisperLanguage` becomes `language` likewise. Both old keys are deleted. |
+| 7 | On `voice-dictation`, `whisperApiKey` and `whisperLanguage` fill missing `apiKey` and `language`. Migrating a key sets `apiKeyProvider` to `whisper`. Both old fields are deleted. |
 | 8 | On `button-grid`, a `columns` value above 3 is set to `3`. |
 | 9 | `customCss` is deleted from every type except `button-grid`. |
 | 10 | A string `title` becomes `_titleLabel` when `title` is non-empty and `_titleLabel` is falsy. An empty `title` on `html` or `static-text` sets `_showTitle: false` when unset. `title` is then deleted. |
@@ -540,7 +542,7 @@ function fileName(path: string): string   // last '/' segment
 
 - **Only the first problem found is reported** (`found[0]`).
 - With no problem, the guard is created open (`pending = false`).
-- With a problem, the private `backupDataFile` copies the file's **text** verbatim, not a re-serialized value, because validation migrates configs in place. The copy goes to `<dataPath>.invalid`, or to `<dataPath>.invalid.<Date.now()>` when that name exists. When `exists()` throws, the base name is used. A failed copy is logged as `[Homepage Blocks] Failed to back up data.json` and returns `null` (`src/utils/loadRecovery.ts:81-104`).
+- With a problem, the private `backupDataFile` copies the file's **text** verbatim, not a re-serialized value, because validation migrates configs in place. The copy goes to `<dataPath>.invalid`, or to `<dataPath>.invalid.<Date.now()>` when that name exists. If an existence check fails or the timestamped name is also taken, the backup fails and the guard blocks writes until a retry succeeds or the original is gone. A failed copy is logged as `[Homepage Blocks] Failed to back up data.json` and returns `null` (`src/utils/loadRecovery.ts:81-104`).
 - The guard is created **pending** when the copy failed. `.gitignore` covers `data.json.invalid*`.
 
 **`DataFileGuard.allowWrite()`** (`src/utils/loadRecovery.ts:121-135`) decides as follows:
@@ -557,7 +559,7 @@ function fileName(path: string): string   // last '/' segment
 `<what>` depends on the problem:
 - `unreadable`: "data.json could not be read, so the default layout was loaded."
 - `unusable`: "data.json does not hold a usable layout, so the default blocks were loaded."
-- `blocks-dropped`: "N block(s) couldn't be loaded (invalid, or past the limit of 100) and were removed." Since M8 the count includes the blocks past `MAX_BLOCKS`, so a hand-edited file with more than 100 blocks is reported and backed up like a file with invalid ones.
+- `blocks-dropped`: "N block(s) couldn't be loaded (invalid, conflicting ID, or past the limit of 100) and were removed." Since M8 the count includes the blocks past `MAX_BLOCKS`, so a hand-edited file with more than 100 blocks is reported and backed up like a file with invalid ones.
 
 `<backup>` depends on whether a copy exists:
 - With a copy: " The original file was saved as `<name>`."
@@ -595,9 +597,9 @@ Concurrent first-use calls, such as the `Promise.all` in `encryptApiKeys` when s
 | Export | Signature | Outcomes |
 |---|---|---|
 | `isEncrypted` | `(value: string) => boolean` | `typeof value === 'string' && value.startsWith('enc:v1:')` |
-| `EncryptResult` | `{ ok: true; value } \| { ok: false; reason: 'fallback-plaintext' \| 'crypto-error'; value; transient }` | |
-| `encryptStringEx` | `(plaintext: string) => Promise<EncryptResult>` | `''` or already encrypted: `ok`, value unchanged. No WebCrypto: `fallback-plaintext`, `transient: false`, plus `console.warn` "WebCrypto unavailable — apiKey will be stored in plaintext on disk". Key load threw: `fallback-plaintext`, `transient: true`. `encrypt()` threw: `crypto-error`, `transient: true`, plus `console.error`. Success: `ok` with the new ciphertext. |
-| `encryptString` | `(plaintext: string) => Promise<string>` | `encryptStringEx(...).value`. Used only by tests. |
+| `EncryptResult` | `{ ok: true; value } \| { ok: false; reason: 'no-key' \| 'crypto-error'; transient }` | Only success returns a value. |
+| `encryptStringEx` | `(plaintext: string) => Promise<EncryptResult>` | Empty strings and ciphertext pass through. A missing device key returns `no-key` with the key load’s `transient` flag. An encryption error returns `crypto-error` with `transient: true`. |
+| `encryptString` | `(plaintext: string) => Promise<string>` | Returns the successful value from `encryptStringEx` or throws when encryption fails. |
 | `DecryptResult` | `{ ok: true; plaintext } \| { ok: false; reason: 'no-key' \| 'corrupt'; transient }` | |
 | `decryptStringEx` | `(value: string) => Promise<DecryptResult>` | Not `enc:v1:`, `''` included: `ok`, value as is. No key: `no-key` with the key load's `transient`. No `:` after the prefix, or a base64 or AES-GCM failure: `corrupt`, `transient: false`. |
 | `decryptString` | `(value: string) => Promise<string \| null>` | Plaintext, or `null` on any failure. Used only by tests. |
@@ -605,7 +607,7 @@ Concurrent first-use calls, such as the `Promise.all` in `encryptApiKeys` when s
 | `rememberCiphertext` | `(plaintext: string, ciphertext: string) => void` | Records a ciphertext made or read under the current device key (`:53-55`) |
 | `_resetDeviceKeyCache` | `() => void` | Sets `cachedKey` and `inflightKey` to `null` and clears the ciphertext memo (`:279-283`). It runs in `onunload` (`src/main.ts:361`), and tests call it to start a new session. |
 
-Outside the core, `VoiceDictationBlock` imports `isEncrypted` to treat a ciphertext as "no usable key on this device" (`src/blocks/VoiceDictationBlock.ts:196`, `:415`, `:728`, `:795`). Its settings capture another device's ciphertext once, when they open, so a provider switch that redraws them, or clearing the field, keeps that key (M56).
+The voice block disables the mic for unreadable keys and for keys bound to another provider. Its settings remember a foreign ciphertext and its original provider when the panel opens. Clearing a typed replacement restores both values (M56).
 
 ### 7.4 `src/utils/apiKeyLayout.ts`
 
@@ -613,13 +615,13 @@ This module applies key encryption to a whole layout. It selects fields by name:
 
 | Export | Signature |
 |---|---|
-| `persistableLayout` | `(layout: LayoutConfig, readPrior: () => Promise<LayoutConfig \| null>) => Promise<LayoutConfig>` |
-| `encryptApiKeys` | `(layout: LayoutConfig, priorOnDisk: LayoutConfig \| null) => Promise<LayoutConfig>` |
+| `persistableLayout` | `(layout: LayoutConfig, readPrior: () => Promise<LayoutConfig \| null>, onKeyNotSaved?: () => void) => Promise<LayoutConfig>` |
+| `encryptApiKeys` | `(layout: LayoutConfig, priorOnDisk: LayoutConfig \| null, onKeyNotSaved?: () => void) => Promise<LayoutConfig>` |
 | `UnreadableKeys` | `{ blocks: string[]; mobileBlocks: string[] }`: block ids per array |
 | `decryptApiKeys` | `(layout: LayoutConfig) => Promise<{ layout: LayoutConfig; stable: boolean; unreadable: UnreadableKeys }>` |
 | `unreadableKeyNotice` | `(unreadable: UnreadableKeys, renderedArray: keyof UnreadableKeys, recorded: unknown) => { notify: boolean; record: string[] }` |
 
-**`persistableLayout`** (`src/utils/apiKeyLayout.ts:31-38`) first replaces every plaintext `apiKey` that the ciphertext memo knows with that ciphertext (`withKnownCiphertext`, private, `:45-58`), returning the same object when none was replaced. It then returns that layout when no block in either array still holds a non-empty plaintext `apiKey`, without calling `readPrior`. Otherwise it returns `encryptApiKeys(layout, await readPrior())`.
+**`persistableLayout`** (`src/utils/apiKeyLayout.ts:31-38`) first replaces every plaintext `apiKey` that the ciphertext memo knows with that ciphertext (`withKnownCiphertext`, private, `:45-58`), returning the same object when none was replaced. It then returns that layout when no block in either array still holds a non-empty plaintext `apiKey`, without calling `readPrior`. Otherwise it returns `encryptApiKeys(layout, await readPrior(), onKeyNotSaved)`.
 
 A device that decrypted its own key holds plaintext in memory, but `decryptApiKeys` recorded the ciphertext it read, so its saves write that same ciphertext and skip the read of `data.json`, drags and auto-height writes included (M57). A key typed this session is encrypted once, by the first save after it; `encryptApiKeys` records the result (`:106`), and later saves reuse it. The comments at `src/main.ts:472-474` and `src/utils/apiKeyLayout.ts:25-27` (the skip covers every drag) now hold.
 
@@ -629,9 +631,10 @@ A device that decrypted its own key holds plaintext in memory, but `decryptApiKe
 |---|---|---|---|
 | Not a string, `''`, or ciphertext | Not called | — | Unchanged |
 | Plaintext | `ok` | — | New ciphertext, recorded in the memo |
-| Plaintext | Failed (any kind) | Ciphertext | The prior ciphertext (refuse-to-downgrade) |
-| Plaintext | Failed, `transient` | None or plaintext | `''`. Memory keeps the plaintext and the next save retries. If the session ends first, the disk copy stays blank. |
-| Plaintext | Failed, permanent (no WebCrypto) | None or plaintext | Plaintext |
+| Plaintext | Failed | Ciphertext | The previous ciphertext together with its original provider |
+| Plaintext | Failed | None or plaintext | `''` |
+
+A failure on either array calls `onKeyNotSaved` once per save. The new key stays in memory and the next save retries. This includes unavailable WebCrypto or IndexedDB. A restart before a successful retry restores only the previous encrypted key or an empty field.
 
 **`decryptApiKeys`** (`src/utils/apiKeyLayout.ts:136-175`) runs sequentially: `blocks` first, then `mobileBlocks`. It returns `{ layout, stable, unreadable }`, where `layout` is `{ ...input, blocks, mobileBlocks }` with new arrays, and it does not modify the object passed in. A decrypted block gets new block and config objects; every other block is kept as the same object. `onload` and `onExternalSettingsChange` assign the returned layout (`src/main.ts:292, 574`).
 
@@ -667,7 +670,7 @@ How `apiKey` moves through each flow:
 | Save | Plaintext is encrypted into a copy, or replaced by the ciphertext this device already holds for it; memory stays plaintext. | `src/main.ts:472-478` |
 | Export | Deleted | `src/settings/HomepageSettingTab.ts:397-404` |
 | Import | Stripped by `ALWAYS_STRIPPED` | `src/utils/importSanitizer.ts:11` |
-| Copy to mobile | Set to `''` when present; ids re-minted | `src/settings/HomepageSettingTab.ts:294-295` |
+| Copy to mobile | Removes both `apiKey` and `apiKeyProvider` and assigns new ids | `src/settings/HomepageSettingTab.ts` |
 | Reset | The reset half's blocks are replaced by default blocks, which hold no key; the other half keeps its keys | `src/utils/layoutReset.ts:53-77` |
 | Duplicate block | Copied by `structuredClone` under a new id | `src/grid/EditHandleBar.ts:82-86` |
 | Several devices | One slot per block: entering a key on any device replaces it for every device that shares the block. In Separate mode the two arrays hold distinct blocks. Every device decrypts both arrays but reports only the one it renders. | §7.4 |
@@ -879,12 +882,13 @@ Notices raised by the core:
 
 | When | Duration | Text begins | Source |
 |---|---|---|---|
-| Load problem | 12 s | `Homepage blocks: data.json …` / `N block(s) couldn't be loaded (invalid, or past the limit of 100) …` | `src/main.ts:272` |
+| Load problem | 12 s | `Homepage blocks: data.json …` / `N block(s) couldn't be loaded (invalid, conflicting ID, or past the limit of 100) …` | `src/main.ts:272` |
 | Blocks of a newer version kept at load | 12 s | `Homepage blocks: N block(s) need a newer version of the plugin. They are kept and not shown.` | `src/main.ts:278` |
 | Decrypt unstable at load | 10 s | `Homepage blocks: voice API key could not be loaded right now.` | `src/main.ts:294` |
 | A new unreadable key | 12 s | `Homepage blocks: the voice notes API key can't be read on this device` | `src/main.ts:393` |
 | A held write made the backup | 12 s | `Homepage blocks: the original data.json was saved as` | `src/main.ts:469` |
-| Save failed (once until a success) | 8 s | `Homepage blocks: failed to save layout.` | `src/main.ts:491` |
+| Save failed (once until a success) | 8 s | `Homepage blocks: failed to save layout.` | `src/main.ts` |
+| Key encryption failed (once until a success) | 10 s | `Homepage blocks: the new voice API key is only in memory. Encryption will be retried on the next save.` | `src/main.ts` |
 | An external `data.json` change holds no usable layout | 12 s | `Homepage blocks: data.json changed on disk but could not be used, so the current layout was kept.` | `src/main.ts:557` |
 | An external change arrives during an edit session | 10 s | `Homepage blocks: the layout changed on another device. Leaving edit mode keeps the layout shown here.` | `src/main.ts:562` |
 | A second edit session is started | default | `The homepage is already being edited in another tab.` | `src/EditToolbar.ts:55` |
@@ -893,7 +897,7 @@ Notices raised by the core:
 | A typed note link that resolves to no note | default | `Homepage blocks: no note named “<path>”.` | `src/utils/openTarget.ts:44` |
 | A Bookmarks or Button grid target with a dangerous scheme | default | `Homepage blocks: blocked an unsafe link.` | `src/utils/openTarget.ts:73` |
 
-The voice block's own Notices (the recording cap, a failed transcription and where its audio was kept) are listed in [blocks.md](../blocks.md) (`voice-dictation`): "Recording stopped near the N MB limit of the transcription service." (`src/blocks/VoiceDictationBlock.ts:501`), N being the send limit in decimal MB,, and for a failed transcription a 10 s Notice with the reason ("Transcription timed out.", the model "is not available to this API key", "No transcript (…)", "The recording is larger than the transcription service accepts.", or "Transcription failed."), followed by "The recording was saved as `<file>`." when the audio and a note were kept (`:592`). The recording is kept even when the block was closed or re-rendered during the request.
+See [Voice notes](../blocks.md) for the upload limit and recovery Notices. After Stop, transcription and note creation continue even if the homepage closes. A 10 s Notice identifies the saved files if transcription or note creation fails, or reports that recovery failed.
 
 Reset layout and Copy to mobile ask first through `ConfirmActionModal` (§6), a dialog rather than a Notice.
 
@@ -901,17 +905,16 @@ Console lines, all prefixed `[Homepage Blocks]`:
 
 | Level | Message | Source |
 |---|---|---|
-| warn | `N block(s) were dropped from the layout on load (invalid, or past the block limit)` | `src/main.ts:273` |
+| warn | `N block(s) were dropped on load (invalid, conflicting ID, or past the block limit)` | `src/main.ts:273` |
 | warn | `data.json changed on disk but holds no usable layout; the loaded layout was kept` | `src/main.ts:555` |
 | warn | `updateBlockConfig: block <id> no longer exists; config patch dropped` | `src/main.ts:623` |
-| error | `Failed to save layout:` followed by the error message only | `src/main.ts:488` |
+| error | `Failed to save layout:` followed by the error name | `src/main.ts` |
 | error | `Failed to back up data.json` | `src/utils/loadRecovery.ts:100` (logged at load only) |
 | error | `device key unavailable (transient)` | `src/utils/apiKeyCrypto.ts:142` |
-| warn | `WebCrypto unavailable — apiKey will be stored in plaintext on disk` | `src/utils/apiKeyCrypto.ts:189` |
-| error | `API key encryption failed — key left unencrypted this save, will retry` | `src/utils/apiKeyCrypto.ts:204` |
+| error | `API key encryption failed, will retry` followed by the error name | `src/utils/apiKeyCrypto.ts` |
 | error | `Import failed:` followed by the error message only | `src/modals/ConfirmImportModal.ts:49` |
 | error | `Action failed:` followed by the error message only (a confirmed Reset or Copy to mobile that rejected) | `src/modals/ConfirmActionModal.ts:30` |
-| error | `VoiceDictation could not keep the recording:` followed by the error message only (the audio of a failed transcription could not be saved) | `src/blocks/VoiceDictationBlock.ts:589` |
+| error | `VoiceDictation failed:` or `VoiceDictation recovery failed:` followed by the error name | `src/blocks/VoiceDictationBlock.ts` |
 
 ---
 
@@ -942,7 +945,7 @@ Run the tests with `npm test`, which runs vitest. `tests/__mocks__/obsidian.ts` 
 | `tests/validation.test.ts` | Type guards, `isValidBlockInstance`, `migrateBlockInstance`, `validateBlocks` (including the `collapsed`/`_expandedH` rules, the reported `MAX_BLOCKS` drop and the id dedup on both arrays), `validateLayout` including the separate-startup defaults, preserved data of a newer version and `toStoredLayout` |
 | `tests/utils/loadRecovery.test.ts` | `loadLayoutWithRecovery` (unreadable, missing, transient lock, unusable, blocks dropped), `DataFileGuard`, `loadProblemMessage`, `newerVersionMessage` |
 | `tests/utils/apiKeyCrypto.test.ts` | `isEncrypted`, the encrypt and decrypt round trip, tampered and malformed ciphertext, a thrown `encrypt()` classified as transient, and one device key under parallel first use |
-| `tests/utils/apiKeyLayout.test.ts` | Two simulated devices sharing a `data.json`, `persistableLayout` (an unchanged key keeps its ciphertext without a read), refuse-to-downgrade, the transient drop, mobile-only encryption, a device key reloaded from IndexedDB, `unreadableKeyNotice`, `decryptApiKeys` leaving its input alone |
+| `tests/utils/apiKeyLayout.test.ts` | Two simulated devices sharing a `data.json`, `persistableLayout` (an unchanged key keeps its ciphertext without a read), provider binding and omission of new keys after encryption failure, mobile-only encryption, a device key reloaded from IndexedDB, `unreadableKeyNotice`, `decryptApiKeys` leaving its input alone |
 | `tests/utils/pathRename.test.ts`, `tests/utils/openTarget.test.ts`, `tests/utils/folderPath.test.ts`, `tests/utils/noteContent.test.ts`, `tests/utils/tags.test.ts`, `tests/utils/voiceProviders.test.ts`, `tests/utils/accentContrast.test.ts` | The helpers of §7.13 |
 | `tests/utils/importSanitizer.test.ts` | `sanitizeImportedConfig` against the real factories (via `registerBlocks()`), style ranges, config ranges, `sanitizeImportedLayout`, active content |
 | `tests/utils/configRanges.test.ts` | `clampConfigNumber` and `rangedNumber` |

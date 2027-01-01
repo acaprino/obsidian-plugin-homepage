@@ -1,4 +1,5 @@
-import { Setting, getLanguage, moment } from 'obsidian';
+import { Setting, getLanguage } from 'obsidian';
+import { moment } from '../utils/moment';
 import { BaseBlock } from './BaseBlock';
 import { createEmojiPicker, EmojiPickerInstance } from '../utils/emojiPicker';
 import { dailyIndex } from '../utils/dailySeed';

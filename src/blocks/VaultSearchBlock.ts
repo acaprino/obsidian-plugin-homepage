@@ -121,10 +121,14 @@ export class VaultSearchBlock extends BaseBlock {
     });
 
     input.addEventListener('focus', () => {
-      if (input.value.trim()) this.showDropdown();
+      if (this.blurTimer !== null) window.clearTimeout(this.blurTimer);
+      this.blurTimer = null;
+      this.search(input.value.trim());
     });
 
     input.addEventListener('blur', () => {
+      if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
       if (this.blurTimer) window.clearTimeout(this.blurTimer);
       this.blurTimer = window.setTimeout(() => { this.blurTimer = null; this.closeDropdown(); }, BLUR_DELAY_MS);
     });
@@ -155,6 +159,7 @@ export class VaultSearchBlock extends BaseBlock {
     this.results = matches.slice(0, MAX_RESULTS);
 
     this.selectedIndex = -1;
+    this.inputEl?.removeAttribute('aria-activedescendant');
     this.renderResults();
     this.liveEl?.setText(this.results.length === 1 ? '1 result' : `${this.results.length} results`);
     if (this.results.length > 0) {

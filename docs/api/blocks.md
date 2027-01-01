@@ -18,7 +18,7 @@ Related docs:
 
 | Piece | Where | Role |
 |---|---|---|
-| `BaseBlock` | `src/blocks/BaseBlock.ts:8` | Abstract base class for every block. Extends Obsidian `Component` |
+| `BaseBlock` | `src/blocks/BaseBlock.ts:11` | Abstract base class for every block. Extends Obsidian `Component` |
 | `BlockFactory` | `src/types.ts:103-116` | Describes one block type: name, default config, default size, auto-height flag, constructor |
 | `registerBlocks()` | `src/main.ts:42-208` | Registers the 17 factories. Exported so tests can register the real ones |
 | `BlockRegistry` | `src/BlockRegistry.ts:3-23` | Singleton `Map<BlockType, BlockFactory>` |
@@ -104,7 +104,7 @@ A block object lives for one mount. `render(el)` is called once per object. Ever
 | Column change, settings Save, duplicate, move up/down, removing the last block | `rerender` via `setColumns` (`:320`) or `EditHandleBar` → `triggerRerender` (`src/grid/EditHandleBar.ts:90,106,175,253`) |
 | A file or folder rename that changed a block's config | `plugin.followRename` saves, then calls `reload()` on every homepage view that is not being edited (`src/main.ts:513-518`) |
 
-These do **not** re-mount: `plugin.updateBlockConfig`, `plugin.saveLayout`, `followRename` in a view that is being edited (it keeps its placeholders; its Discard snapshot is rewritten), and responsive column changes. `ResponsiveColumnsManager` updates GridStack nodes in place (`src/grid/ResponsiveColumns.ts:106-211`).
+These do **not** re-mount: `plugin.updateBlockConfig`, `plugin.saveLayout`, `followRename` in a view that is being edited (it keeps its placeholders; its Discard snapshot is rewritten), and responsive column changes. `ResponsiveColumnsManager` updates GridStack nodes in place (`src/grid/ResponsiveColumns.ts:106-187`).
 
 Consequences:
 
@@ -114,14 +114,14 @@ Consequences:
 ### Render errors and the skeleton
 
 - **Throw handling.** A synchronous throw from `render` is caught and turned into a rejected promise, so it takes the same path as a failed async render (`src/GridLayout.ts:613-622`). A rejection logs `[Homepage Blocks] Error rendering block <type>:` and replaces the content with the text `Error rendering block. Check console for details.` (`:631-635`).
-- **Own error UI.** Blocks should catch their own errors and call `renderErrorHint` for a styled message (as `src/blocks/EmbeddedNoteBlock.ts:51-54` does). GridLayout's text is the fallback.
+- **Error UI.** Pass the initial render promise to `renderWithFallback` to handle a rejected render with a block-specific message. GridLayout handles uncaught errors.
 - **Skeleton.** It is created only on the initial render (`src/GridLayout.ts:608`). For an async render it goes when the promise settles (`:628`, `:632`), and at the latest after `SKELETON_MAX_MS`, 300 ms (`:24`, `:612`): an Embedded Note waited for every remote image in the note, forever when a host never answered. The auto-height measurement still waits for the whole promise, so resolve it when the first useful paint is done, not after background work.
 
 ---
 
 ## BaseBlock
 
-`export abstract class BaseBlock extends Component` (`src/blocks/BaseBlock.ts:8`).
+`export abstract class BaseBlock extends Component` (`src/blocks/BaseBlock.ts:11`).
 
 ### Constructor and fields
 
@@ -132,8 +132,8 @@ Consequences:
 | `app` | protected | Obsidian `App` |
 | `instance` | protected | The `BlockInstance` this object was mounted from. It is a **snapshot**: it is never updated after mount. See [Reading config](#reading-config-instance-versus-liveconfig) |
 | `plugin` | protected | `IHomepagePlugin` (`src/types.ts:105-141`). Blocks today use only `activeBlocks()` and `updateBlockConfig()`, plus `saveActiveBlocks()` in StaticText's `onunload` (`src/blocks/StaticTextBlock.ts:30`). See [plugin.md](plugin.md) |
-| `containerEl` | protected, `HTMLElement \| null` | Set it to `el` in `render()`. Until it is set, a scheduled `fn` never runs and `requestAutoHeight` dispatches nothing, so the requests `observeWidthForAutoHeight` and `observeSizeForAutoHeight` make are dropped too (`:18`, `:150-151`, `:174`) |
-| `_headerContainer`, `_scheduleTimer`, `_renderGen`, `_widthObserver`, `_widthRafId`, `_sizeObserver`, `_sizeRafId` | private | Internal state for the helpers below (`:9-15`) |
+| `containerEl` | protected, `HTMLElement \| null` | Set it to `el` in `render()`. Until it is set, a scheduled `fn` never runs and `requestAutoHeight` dispatches nothing, so the requests `observeWidthForAutoHeight` and `observeSizeForAutoHeight` make are dropped too (`:21`, `:161-167`, `:194-196`) |
+| `_headerContainer`, `_scheduleTimer`, `_renderGen`, `_widthObserver`, `_widthRafId`, `_sizeObserver`, `_sizeRafId` | private | Internal state for the helpers below (`:12-18`) |
 
 `TITLE_SIZE_RE = /^h[1-6]$/` is exported from the same file (`:6`). `BlockSettingsModal` and `importSanitizer` use it too.
 
@@ -141,22 +141,24 @@ Consequences:
 
 | Member | Kind | You… | Summary | Line |
 |---|---|---|---|---|
-| `render(el)` | abstract, `void \| Promise<void>` | implement | Build the block into `.block-content` | `:28` |
-| `renderContentSettings(body, draft)` | public, default no-op | override | Block-specific controls for the settings modal's Content tab | `:33` |
-| `hasUnsavedInlineState()` | public, default `false` | override | Return `true` while unsaved inline UI would be lost by a re-mount | `:41-43` |
-| `liveConfig()` | protected | call | The block's config as the layout holds it now | `:51-53` |
-| `setHeaderContainer(el)` | public | don't call | GridLayout points header output at the header zone | `:56-58` |
-| `renderHeader(el, title)` | protected | call | Render or remove the header label, and make the header zone the collapse toggle while it shows one | `:63-97` |
-| `renderErrorHint(el, message)` | protected | call | Empty `el` and show a ⚠ error state | `:105-110` |
-| `openLinksOnClick(el, sourcePath)` | protected | call | Make `[[links]]` in rendered Markdown open on click | `:124-135` |
-| `scheduleRender(delayMs, fn)` | protected | call | Debounced re-render, then an auto-height request; a failure shows an error hint | `:146-170` |
-| `requestAutoHeight()` | protected | call | Ask the grid to re-measure this block | `:173-175` |
-| `observeWidthForAutoHeight(el)` | protected | call | Re-measure when `el` changes width | `:183-201` |
-| `observeSizeForAutoHeight(el)` | protected | call | Re-measure when `el` changes width or height after mount | `:209-222` |
-| `onDayChange(fn)` | protected | call | Run `fn` when the local calendar day changes while mounted | `:235-243` |
-| `nextGeneration()` | protected | call | Start a render generation; returns its number | `:246-248` |
-| `isStale(gen)` | protected | call | `true` once a newer generation has started | `:251-253` |
-| `onunload()` | public | override with `super.onunload()` | Clears the schedule timer and both observers | `:255-266` |
+| `render(el)` | abstract, `void \| Promise<void>` | implement | Build the block into `.block-content` | `:31` |
+| `renderContentSettings(body, draft)` | public, default no-op | override | Block-specific controls for the settings modal's Content tab | `:36` |
+| `hasUnsavedInlineState()` | public, default `false` | override | Return `true` while unsaved inline UI would be lost by a re-mount | `:44-46` |
+| `liveConfig()` | protected | call | The block's config as the layout holds it now | `:54-56` |
+| `setHeaderContainer(el)` | public | don't call | GridLayout points header output at the header zone | `:59-61` |
+| `renderHeader(el, title)` | protected | call | Render or remove the header label, and make the header zone the collapse toggle while it shows one | `:66-100` |
+| `renderErrorHint(el, message)` | protected | call | Empty `el` and show a ⚠ error state | `:108-113` |
+| `renderWithFallback(el, render, message)` | protected | call | Await a render promise and show a failure only for the current generation | `:116-125` |
+| `openLinksOnClick(el, sourcePath)` | protected | call | Make `[[links]]` in rendered Markdown open on click | `:139-150` |
+| `scheduleRender(delayMs, fn)` | protected | call | Debounce refreshes, request auto-height on success and ignore stale completions | `:161-191` |
+| `requestAutoHeight()` | protected | call | Ask the grid to re-measure this block | `:194-196` |
+| `observeWidthForAutoHeight(el)` | protected | call | Re-measure when `el` changes width | `:204-222` |
+| `observeSizeForAutoHeight(el)` | protected | call | Re-measure when `el` changes width or height after mount | `:230-243` |
+| `onDayChange(fn)` | protected | call | Run `fn` when the local calendar day changes while mounted | `:256-264` |
+| `nextGeneration()` | protected | call | Start a new render generation and return its number | `:267-269` |
+| `isStale(gen)` | protected | call | `true` after a newer render starts or the block unloads | `:272-274` |
+| `mapRenderItems(gen, items, load)` | protected | call | Run up to six tasks at a time per render, preserve input order and stop starting tasks once stale | `:277-288` |
+| `onunload()` | public | override with `super.onunload()` | Invalidate outstanding renders, release container references and clear the timer and both observers | `:290-304` |
 
 Inherited from `Component` and used by blocks: `registerEvent`, `registerInterval`, `registerDomEvent`, `register`. Use them for everything that must stop when the block unloads. Raw `setInterval` and `vault.on` are forbidden by `CLAUDE.md`.
 
@@ -189,7 +191,8 @@ Rules:
 
 ### Empty and error states
 
-- **`renderErrorHint(el, message)`** empties `el` and renders `div.block-empty-hint.block-error-hint > div.block-empty-hint-icon (⚠) + div.block-empty-hint-text` (`src/blocks/BaseBlock.ts:105-110`). The header zone is untouched.
+- **`renderErrorHint(el, message)`** empties `el` and renders `div.block-empty-hint.block-error-hint > div.block-empty-hint-icon (⚠) + div.block-empty-hint-text` (`src/blocks/BaseBlock.ts:108-113`). The header zone is untouched.
+- **`renderWithFallback(el, render, message)`** captures the generation when called. Start the asynchronous render first, as in `return this.renderWithFallback(el, this.renderContent(el), message)`. The helper logs and displays errors only while that generation is current. The content function still needs to check `isStale` before writing after an `await`.
 - **Empty states.** Blocks build the same structure by hand, without `block-error-hint`: a `block-empty-hint` div holding an emoji icon div and a text div (`src/blocks/StaticTextBlock.ts:78-82`). The styles are at `styles.css:597-626`.
 
 ### Reading config: `instance` versus `liveConfig()`
@@ -222,7 +225,7 @@ To persist a change from view mode, call `plugin.updateBlockConfig(id, patch)`. 
 
 Do not build a blocks array yourself and call `saveLayout`. A blocks array read earlier can overwrite a drag that landed in between (`src/main.ts:603-609`).
 
-The reference implementation is StaticText's pencil editor (`src/blocks/StaticTextBlock.ts:90-160`):
+The reference implementation is StaticText's pencil editor (`src/blocks/StaticTextBlock.ts:85-160`):
 
 ```mermaid
 sequenceDiagram
@@ -238,29 +241,31 @@ sequenceDiagram
   B->>P: updateBlockConfig(id, { content })
   P-->>B: resolves after the write
   B->>B: finally: inlineEditActive = false
-  B->>B: renderContent(el) reads liveConfig()
-  B->>B: requestAutoHeight()
+  opt Original block is still mounted
+    B->>B: render(el) reads liveConfig()
+    B->>B: requestAutoHeight()
+  end
 ```
 
 Rules taken from it:
 
-- Set the unsaved flag when the editor opens and clear it only once the save has landed (`.finally`, `:137`). Until then an external `rerender()` cannot wipe the editor.
-- Lock the inputs while the save is in flight (`:128-130`), so text typed meanwhile is not lost and Cancel cannot claim to undo a save already under way.
-- Re-render from `liveConfig()`, never from `this.instance` (`:52`, `:91`).
-- Cancel clears the flag and re-renders from `liveConfig()` (`:143-146`).
-- A re-render that fails after Save or Cancel shows the block's error hint (`showRenderFailure`, `:45`, `:140`, `:146`).
+- Set the unsaved flag when the editor opens and clear it only once the save has landed (`.finally`, `:132`). Until then an external `rerender()` cannot wipe the editor.
+- Lock the inputs while the save is in flight (`:123-125`), so text typed meanwhile is not lost and Cancel cannot claim to undo a save already under way.
+- Re-render from `liveConfig()` only if the original container is still mounted (`:131-134`). A pending save can finish after unload.
+- Cancel clears the flag and re-renders from `liveConfig()` (`:141-145`).
+- A failed save shows “Couldn’t save this content.” in the original container while mounted. A failed render after Save or Cancel uses `renderWithFallback` and shows “Couldn’t render this content.” only while current.
 
 ### Re-rendering: `scheduleRender`, `nextGeneration`, `isStale`
 
-`scheduleRender(delayMs, fn)` (`src/blocks/BaseBlock.ts:146-170`):
+`scheduleRender(delayMs, fn)` lives in `src/blocks/BaseBlock.ts:161-191`.
 
 - **Debounce.** There is one timer per block object. A new call clears the pending one, so the last `fn` wins. RandomNote's two triggers with different delays share this timer (`src/blocks/RandomNoteBlock.ts:34-35`).
 - **Connection check.** When the timer fires it does nothing unless `containerEl?.isConnected`. It then calls `fn(containerEl)`.
-- **After `fn`.** A sync `fn` is followed by `requestAutoHeight()` straight away. An async `fn` gets it after it resolves.
-- **Failures.** A synchronous throw from `fn` and a rejection of its promise take the same path (`:152-166`): the error is logged as `` [Homepage Blocks] <ClassName> re-render failed: `` and `renderErrorHint(el, 'Couldn’t refresh this block — check the console for details.')` replaces the content. No auto-height request follows.
-- **Unload.** The pending timer is cleared (`:256-259`).
+- **After `fn`.** A synchronous callback requests auto-height immediately. A promise requests it on success only if the generation is still current.
+- **Failures.** A synchronous throw or a current render’s rejection logs `[Homepage Blocks] <ClassName> re-render failed:` and displays “Couldn’t refresh this block — check the console for details.” Stale rejections leave the DOM untouched. Neither path requests auto-height.
+- **Unload.** The block clears the pending timer and invalidates the render generation.
 
-`nextGeneration()` / `isStale(gen)` (`src/blocks/BaseBlock.ts:246-253`) is a per-object counter. Use it in every async render:
+`nextGeneration()` and `isStale(gen)` use a counter per block (`src/blocks/BaseBlock.ts:267-274`). Start a generation before the first `await` in each asynchronous render.
 
 ```ts
 private async renderContent(el: HTMLElement): Promise<void> {
@@ -272,13 +277,17 @@ private async renderContent(el: HTMLElement): Promise<void> {
 }
 ```
 
-A stale check placed after the last DOM write does nothing. StaticText's check at `src/blocks/StaticTextBlock.ts:87` is one.
+Check the generation before writing an error message as well as before showing a successful result. A check after the last DOM write cannot undo that write.
 
-The scheduled path shows a generic hint. Put the try/catch and `renderErrorHint` inside the content function when scheduled re-renders should show the block's own message.
+For a custom error on scheduled updates, handle the error in the content function and call `renderErrorHint` after the generation check.
+
+### Bounded work with `mapRenderItems(gen, items, load)`
+
+Quotes uses this helper for tagged notes and Image gallery uses it for uncached thumbnails. Each call runs at most six tasks at once (`RENDER_CONCURRENCY`) and stores results in input order. A newer render or unload stops the queue. Tasks already started can finish, so check `isStale(gen)` inside a task before any DOM write and again before using the returned array. Catch individual errors inside `load` when a failed item should leave the rest of the list usable.
 
 ### Day changes: `onDayChange(fn)`
 
-`onDayChange(fn)` (`src/blocks/BaseBlock.ts:235-243`) checks every minute, through `registerInterval`, whether the local calendar day (`dailyEpochDay()`, `src/utils/dailySeed.ts`) has changed since the last check, and runs `fn` once when it has. Call it once from `render()`. A block whose pick depends on the day uses it to roll over at midnight while the homepage stays open: QuotesList and RandomNote schedule a re-render from it when their daily seed is on (`src/blocks/QuotesListBlock.ts:77`, `src/blocks/RandomNoteBlock.ts:36`).
+`onDayChange(fn)` (`src/blocks/BaseBlock.ts:256-264`) checks every minute, through `registerInterval`, whether the local calendar day (`dailyEpochDay()`, `src/utils/dailySeed.ts`) has changed since the last check, and runs `fn` once when it has. Call it once from `render()`. A block whose pick depends on the day uses it to roll over at midnight while the homepage stays open: QuotesList and RandomNote schedule a re-render from it when their daily seed is on (`src/blocks/QuotesListBlock.ts:77`, `src/blocks/RandomNoteBlock.ts:36`).
 
 ### Auto-height helpers
 
@@ -303,40 +312,40 @@ How a request travels:
 flowchart TD
   A["requestAutoHeight()<br/>scheduleRender completion<br/>observeWidthForAutoHeight<br/>observeSizeForAutoHeight"] -->|"CustomEvent 'request-auto-height', bubbles, from containerEl"| L["listener on the grid item<br/>(attached at mount only if shouldAutoHeight)"]
   L --> R["re-read live instance;<br/>stop unless shouldAutoHeight(live)"]
-  M["GridLayout after first render<br/>ResponsiveColumns narrow (2+ columns) or restore"] --> Q
+  M["First render, reopening a card<br/>or changing to 2+ columns"] --> Q
   R --> Q["AutoHeightManager.request<br/>one rAF batch"]
   Q --> X{"single column,<br/>collapsed, no marker,<br/>or offsetHeight 0?"}
   X -->|yes| N["no change"]
   X -->|no| U["rows = max(1, ceil(total / cellHeight))<br/>gridStack.update(h) if rows changed"]
-  U -->|"any block resized"| P["repack all nodes;<br/>debounced persist (x/y/w only for auto-height and collapsed blocks)"]
+  U -->|"any block resized"| P["Repack compact layouts<br/>Request one debounced persist"]
 ```
 
 Details:
 
 - **Listener lifetime.** The listener is attached at mount only when `shouldAutoHeight(instance)` is true, and it re-checks the live instance on every event (`src/GridLayout.ts:593-606`). A block mounted as not-auto-height ignores requests until it is re-mounted.
-- **What is measured.** `measureAndResize` takes the **first** `[data-auto-height-content]` in the grid item (`src/grid/AutoHeight.ts:108`). Mark exactly one element, and one whose height is its content's. Do not mark `el` when CSS makes it fill the cell: its height is then the cell's, and each measurement adds the padding again and grows the block by a row. RandomNote marks its inner card `.random-note-body` for this reason (`src/blocks/RandomNoteBlock.ts:129-134`).
-- **Formula.** Header-zone height + wrapper padding + content height + gaps + 2 × margin + 4 px, divided by the cell height and rounded up, with a minimum of 1 row (`src/grid/AutoHeight.ts:124-151`). The block can grow or shrink.
+- **What is measured.** `runBatch` takes the **first** `[data-auto-height-content]` in the grid item (`src/grid/AutoHeight.ts:79`). Mark exactly one element, and one whose height is its content's. Do not mark `el` when CSS makes it fill the cell: its height is then the cell's, and each measurement adds the padding again and grows the block by a row. RandomNote marks its inner card `.random-note-body` for this reason (`src/blocks/RandomNoteBlock.ts:129-134`).
+- **Formula.** Header-zone height + wrapper padding + content height + gaps + 2 × margin + 4 px, divided by the cell height and rounded up, with a minimum of 1 row (`src/grid/AutoHeight.ts:115-132`). The block can grow or shrink.
 - **No-ops.**
   - Single-column mode, where CSS sizes the blocks (`:66-69`).
-  - Collapsed blocks (`:112-113`).
-  - A missing marker or header zone, or a marker whose `offsetHeight` is 0 (`:117`, `:140`).
-- **Persistence.** For auto-height blocks `LayoutPersister` writes only `x/y/w`, never `h`, and in a narrowed (responsive) layout it writes nothing for them (`src/grid/LayoutPersister.ts:94-120`). The same rule covers a collapsed block, whose node is drawn at a display height, except in edit mode with a visible title (`nodeShowsStoredHeight`, `:31-34`). The stored `h` is whatever another path last wrote: `defaultSize.h` at creation, the last persisted height from a period when the block was not auto-height, or, when the block is expanded after a collapse, its `_expandedH`, the GridStack height read when it was collapsed (`src/grid/CollapseToggle.ts:74-89`). Expanding uses `_expandedH` only when it is a number ≥ 1, and the block's `h` otherwise.
-- **Edit mode.** Auto-height blocks are drawn at 2 rows (`src/GridLayout.ts:21`, `:440`), and their vertical resize handles are hidden (`styles.css:2579-2583`).
+  - Collapsed blocks (`:78`).
+  - A missing marker or header zone, or a marker whose `offsetHeight` is 0 (`:79-81`, `:92-93`).
+- **Persistence.** Automatic cards keep their stored `h`. `LayoutPersister` writes only `x/y/w` at the canonical width and skips these cards when the pane is narrow (`src/grid/LayoutPersister.ts:103-131`). On expansion, `_expandedH` supplies an initial display height while the grid schedules a fresh measurement (`src/grid/CollapseToggle.ts:83-95`).
+- **Edit mode.** Compact layouts show automatic placeholders at two rows. Free placement uses the stored height. Both hide vertical resize handles (`src/GridLayout.ts:436`, `styles.css:2673-2676`).
 
-`requestAutoHeight()` (`src/blocks/BaseBlock.ts:173-175`) dispatches the event from `containerEl`. Call it after content changes outside `scheduleRender`, as StaticText does after an inline save. It does nothing while `containerEl` is null.
+`requestAutoHeight()` (`src/blocks/BaseBlock.ts:194-196`) dispatches the event from `containerEl`. Call it after content changes outside `scheduleRender`, as StaticText does after an inline save. It does nothing while `containerEl` is null.
 
-`observeWidthForAutoHeight(el)` (`:183-201`):
+`observeWidthForAutoHeight(el)` is defined at `:204-222`.
 
 - **One observer per block.** Calling it again disconnects the previous observer, so it is safe to call on every render with a fresh element.
 - **What triggers a request.** It dispatches when the observed width is `> 0` and differs from the last width seen, throttled to one request per animation frame. `prevWidth` starts at 0, so the first non-zero callback also dispatches (`:189-198`).
-- **Cleanup.** The observer is disconnected in `BaseBlock.onunload` (`:260-264`), not through `register()`.
+- **Cleanup.** `BaseBlock.onunload` disconnects the observer (`:298-302`).
 - **When to use it.** Use it when content reflows with width: wrapping text, grids, multi-column lists. ButtonGrid, ImageGallery, QuotesList and RandomNote call it.
 
 `observeSizeForAutoHeight(el)` (`:209-222`) is the variant for content whose height changes after the first render without the block re-rendering: an image that loads late, a folded callout opened, a Dataview refresh.
 
 - **What triggers a request.** A change of width **or** height of `el`, throttled to one request per animation frame. The first report, the size at mount, only records the size; a report with width 0 (a hidden tab) is ignored (`:211-220`).
 - **Which element.** Observe the content-sized element, the one carrying `AUTO_HEIGHT_ATTR`. Observing an element that fills the cell would feed the cell's own resize back as a request.
-- **One observer per block.** A new call disconnects the previous one; `onunload` disconnects it through `stopSizeObserver` (`:224-228`, `:265`).
+- **One observer per block.** A new call disconnects the previous one. `onunload` disconnects it through `stopSizeObserver` (`:245-249`, `:303`).
 - **Users.** StaticText (unless `heightMode` is `fixed`, `src/blocks/StaticTextBlock.ts:73-76`) and EmbeddedNote in `grow` mode (`src/blocks/EmbeddedNoteBlock.ts`).
 
 ### Content settings: `renderContentSettings(body, draft)`
@@ -370,7 +379,7 @@ The shared `BlockSettingsModal` has four tabs: Header, Body, Card and Content. T
 
 ### Cleanup
 
-- `BaseBlock.onunload` clears the `scheduleRender` timer and the width and size observers (`src/blocks/BaseBlock.ts:255-266`). A subclass that overrides `onunload` must call `super.onunload()`, as ImageGallery does (`src/blocks/ImageGalleryBlock.ts:246-247`).
+- `BaseBlock.onunload` invalidates the generation, clears the content and header references, cancels the pending refresh and disconnects the width and size observers (`src/blocks/BaseBlock.ts:290-304`). A subclass that overrides `onunload` must call `super.onunload()`, as ImageGallery does (`src/blocks/ImageGalleryBlock.ts:222-223`).
 - Everything registered through `registerEvent`, `registerInterval`, `registerDomEvent` or `register` is released by `unload()`.
 - DOM appended outside `el` (overlays or dropdowns on `el.doc.body`) must be removed through `register(() => node.remove())`, as VaultSearch does (`src/blocks/VaultSearchBlock.ts:80-87`).
 - A timer the block starts and restarts itself (VoiceDictation's elapsed timer and "Saved" flash) keeps one handle, cleared before each restart and in a single `register` cleanup, rather than one `registerInterval` or `register` call per use, which piles up until unload (`src/blocks/VoiceDictationBlock.ts:152-156`, `:304-334`).
@@ -440,8 +449,9 @@ Special keys:
   - A factory may still list `_` keys in `defaultConfig` to seed shared styling. Several seed `_titleLabel`. `spacer` seeds `_showTitle`, `_showBorder`, `_showBackground` and `_showHeaderAccent`, all `false` (`src/main.ts:173`).
 - **Secrets.** Name a secret field `apiKey`. Encryption at rest is keyed on that field name for any block type (`src/utils/apiKeyLayout.ts:6-22`, `:69-115`), and the key is decrypted into memory on load (`decryptApiKeys`, `:136-175`, which returns a new layout and leaves its input untouched).
   - A key this device cannot decrypt stays ciphertext in memory. Test it with `isEncrypted(apiKey)` and treat a match as "no usable key", never sending it (`src/blocks/VoiceDictationBlock.ts:193-201`, `:415-418`).
-  - There is one `apiKey` per block.
-  - Duplicate copies it (`src/grid/EditHandleBar.ts:82-86`). Copy-to-mobile blanks it (`src/settings/HomepageSettingTab.ts:295`).
+  - A voice block has one `apiKey`. `apiKeyProvider` records the service that owns it. `hasProviderKey` checks this association before enabling the microphone and again before starting a recording. The block captures the approved provider and key together for the entire recording.
+  - If encryption fails, `persistableLayout` keeps the prior ciphertext and its provider or writes an empty key. A Notice warns that the replacement lives only in memory until a later save succeeds.
+  - Duplicate copies both fields. Copy-to-mobile, export and import strip them. `apiKeyProvider` is internal metadata and stays out of `defaultConfig`.
   - The unreadable-key Notice names "the voice notes API key" (`src/main.ts:377`), and the transient-failure Notice names the "voice API key" (`src/main.ts:272`), so a second block type with `apiKey` would get misleading messages.
 
 Keep the factory default and the block's own fallback identical. A block created from the default layout, or edited by hand, lacks keys and gets the fallback instead. Current drift:
@@ -522,7 +532,7 @@ These are registered in this order, which is also the order of the Add Block pic
 | File or folder renamed | `src/main.ts:503-519`, `src/utils/pathRename.ts` (`followRenameInBlock`) | Every path a config names that the rename concerns: Embedded note `filePath`, the Gallery, Quick links and Voice notes folders, Recent files' `excludeFolders`, the typed note links of Button grid, Quick links and Bookmarks (a value with a URL scheme is left alone), with or without `.md`, and paths inside a renamed folder; a link typed as `[[...]]`, with a heading or an alias, keeps them (`renameLink`, `src/utils/pathRename.ts:30-44`), and a link typed by bare name follows only when that name no longer resolves to another note (`getFirstLinkpathDest`); in both arrays and in an open session's Discard snapshot; when a path changed, every view not being edited is reloaded |
 | Duplicate | `src/grid/EditHandleBar.ts:79-90` | `structuredClone` of the current block (including `apiKey`), new id |
 | Import | `src/utils/importSanitizer.ts:121-137` | Each block's `config` filtered by `defaultConfig` and the shared validators, numbers clamped to `CONFIG_RANGES`; with "Import without content", the active-content keys reset to their defaults (`:201-220`) |
-| Copy desktop to mobile | `src/settings/HomepageSettingTab.ts:283-300` | `fitBlocksToColumns`: clones with new ids, widths and `x` fitted to the mobile columns and packed so no blocks overlap; `apiKey` set to `''` where present |
+| Copy desktop to mobile | `src/settings/HomepageSettingTab.ts:283-300` | `fitBlocksToColumns`: clones with new ids, widths and `x` fitted to the mobile columns and packed so no blocks overlap; `apiKey` and `apiKeyProvider` removed |
 | Load | `src/validation.ts:126-232` | Legacy keys migrated, `button-grid` `columns` above 3 capped at 3, `customCss` dropped from other types (`:193-203`); `config` must be an object; other values unchecked |
 
 Full flows: [../flows.md](../flows.md).
@@ -720,7 +730,7 @@ Conventions: [../styling.md](../styling.md).
 
 ### 9. Test
 
-Tests use vitest with happy-dom. `obsidian` is aliased to `tests/__mocks__/obsidian.ts` (`vitest.config.ts`), and `tests/setup.ts` installs the Obsidian DOM helpers and fake IndexedDB.
+Tests use vitest with happy-dom. `obsidian` is aliased to `tests/__mocks__/obsidian.ts` (`vitest.config.mts`), and `tests/setup.ts` installs the Obsidian DOM helpers and fake IndexedDB.
 
 - **Mock `Component`.**
   - It mirrors Obsidian's lifecycle: `load()` runs `onload()` once; `unload()` does nothing unless the component was loaded, then unloads the children, runs the `register()` callbacks in reverse order and calls `onunload()` last. Call `block.load()` before `render()`, as `GridLayout.mountBlock` does, or `unload()` skips `onunload()`.
@@ -779,8 +789,8 @@ Verified in code. Avoid repeating them in new blocks.
 
 | Claim | Code |
 |---|---|
-| `BaseBlock.ts:181` docstring: `observeWidthForAutoHeight` cleanup "is registered automatically via `this.register()`" | Cleanup is in `BaseBlock.onunload` (`:260-264`), as `CLAUDE.md` says; overriding `onunload` without `super.onunload()` leaks the observer, and the size observer too (`:265`) |
+| `BaseBlock.ts:202` docstring: `observeWidthForAutoHeight` cleanup "is registered automatically via `this.register()`" | Cleanup is in `BaseBlock.onunload` (`:298-302`), as `CLAUDE.md` says; overriding `onunload` without `super.onunload()` leaks the observer, and the size observer too (`:303`) |
 | `BaseBlock.ts:189`: "0 skips the initial observe() callback" | The first callback with a non-zero width dispatches a request (`:190-198`). `observeSizeForAutoHeight` does skip its first report (`:211`) |
 | `BaseBlock.ts:61`: `renderHeader` respects `_showTitle`, `_titleLabel`, `_titleEmoji` | It also applies `_titleSize` (`:90-91`) and sets or removes the header zone's `role`, `tabindex` and `aria-expanded` (`:76-88`) |
-| `src/types.ts:113`: "GridLayout persists height specially" for auto-height blocks | `LayoutPersister` never writes their `h`, only `x/y/w` (`src/grid/LayoutPersister.ts:94-120`); while a block is auto-height, the only grid path that sets its `h` is expanding it after a collapse (`src/grid/CollapseToggle.ts:82-89`) |
-| `CLAUDE.md` Lightbox: "ownership is scoped per block instance (`myLightboxAc`) to prevent cross-instance interference" | Per-instance ownership (`myLightboxAc`, `src/blocks/ImageGalleryBlock.ts:229`, `:246-255`) only decides which block closes it on unload; the lightbox itself is a module-level singleton, `activeLightbox` (`:19`), so opening one closes any other (`:41`) |
+| `src/types.ts` describes special height persistence for automatic blocks | `LayoutPersister` updates only `x/y/w` for automatic cards. Reopening retains stored `h` while the display height is measured again (`src/grid/LayoutPersister.ts:119-131`, `src/grid/CollapseToggle.ts:83-95`). |
+| `CLAUDE.md` Lightbox: "ownership is scoped per block instance (`myLightboxAc`) to prevent cross-instance interference" | Per-instance ownership (`myLightboxAc`, `src/blocks/ImageGalleryBlock.ts:205`, `:222-230`) only decides which block closes it on unload; the lightbox itself is a module-level singleton, `activeLightbox` (`:19`), so opening one closes any other (`:38`) |

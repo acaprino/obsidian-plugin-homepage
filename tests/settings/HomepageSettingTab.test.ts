@@ -18,7 +18,7 @@ function openHomepage(plugin: IHomepagePlugin, app: App): HomepageView {
 function renderTab(layout: LayoutConfig = getDefaultLayout()): { tab: HomepageSettingTab; view: HomepageView; plugin: IHomepagePlugin } {
   const plugin = {
     layout,
-    saveLayout: async (l: LayoutConfig) => { plugin.layout = l; },
+    saveLayout: async (l: LayoutConfig) => { plugin.layout = l; return 'saved'; },
     register: () => {},
     isMobileActive: () => false,
     activeBlocks: () => plugin.layout.blocks,
@@ -101,9 +101,47 @@ describe('HomepageSettingTab import errors (R6)', () => {
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText, writeText: async () => {} } });
   }
 
+  it('warns about invalid or unsupported blocks before confirming a partial import', async () => {
+    const { tab } = renderTab();
+    const open = vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) { this.onOpen(); });
+    const future = { id: 'f', type: 'future', x: 0, y: 0, w: 1, h: 1, config: {} };
+    useClipboard(async () => JSON.stringify({ blocks: [future], mobileBlocks: [false] }));
+    try {
+      importButton(tab.containerEl).click();
+      await vi.waitFor(() => expect(open).toHaveBeenCalled());
+      expect(open.mock.instances[0].contentEl.textContent).toContain('2 block(s) will be skipped');
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each(['failed', 'blocked'] as const)('does not confirm or keep an import when the save is %s', async result => {
+    const { tab, plugin, view } = renderTab();
+    const original = plugin.layout;
+    const reload = vi.spyOn(view, 'reload').mockResolvedValue();
+    const open = vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) { this.onOpen(); });
+    vi.spyOn(plugin, 'saveLayout').mockImplementation(async layout => { plugin.layout = layout; return result; });
+    useClipboard(async () => JSON.stringify({ columns: 5, blocks: [], mobileBlocks: [] }));
+    try {
+      const button = importButton(tab.containerEl);
+      button.click();
+      await vi.waitFor(() => expect(open).toHaveBeenCalled());
+      const confirm = [...open.mock.instances[0].contentEl.querySelectorAll('button')].find(b => b.textContent === 'Import')!;
+      confirm.click();
+      await vi.waitFor(() => expect(button.textContent).toBe('Import failed'));
+      expect(plugin.layout).toBe(original);
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it.each([
     ['text that is not JSON', () => Promise.resolve('not json'), 'Invalid JSON'],
     ['JSON that is not a layout', () => Promise.resolve('[1, 2]'), 'Not a layout'],
+    ['a null value', () => Promise.resolve('null'), 'Not a layout'],
+    ['an unrelated object', () => Promise.resolve('{"notes":[]}'), 'Not a layout'],
+    ['a null desktop layout', () => Promise.resolve('{"blocks":null}'), 'Not a layout'],
     ['a clipboard that cannot be read', () => Promise.reject(new Error('denied')), 'Clipboard unavailable'],
   ])('names the problem for %s', async (_what, readText, label) => {
     useClipboard(readText);
@@ -175,7 +213,7 @@ describe('HomepageSettingTab export (M123)', () => {
   it('copies a layout with no API key and no custom CSS, on either platform', async () => {
     const layout = {
       ...getDefaultLayout(),
-      blocks: [{ id: 'v', type: 'voice-dictation' as const, x: 0, y: 0, w: 2, h: 3, config: { apiKey: 'sk-secret', folder: 'Voice' } }],
+      blocks: [{ id: 'v', type: 'voice-dictation' as const, x: 0, y: 0, w: 2, h: 3, config: { apiKey: 'sk-secret', apiKeyProvider: 'whisper', folder: 'Voice' } }],
       mobileBlocks: [{ id: 'b', type: 'button-grid' as const, x: 0, y: 0, w: 1, h: 3, config: { customCss: '--hp-btn-bg: red', apiKey: 'sk-mobile' } }],
     };
     const { tab } = renderTab(layout);
@@ -186,6 +224,7 @@ describe('HomepageSettingTab export (M123)', () => {
     await vi.waitFor(() => expect(copied).not.toBe(''));
 
     expect(copied).not.toContain('sk-secret');
+    expect(copied).not.toContain('apiKeyProvider');
     expect(copied).not.toContain('sk-mobile');
     expect(copied).not.toContain('customCss');
     expect(JSON.parse(copied).blocks[0].config.folder).toBe('Voice');
@@ -207,7 +246,8 @@ describe('HomepageSettingTab Copy to mobile and a newer version (M58, after revi
     const future = { id: 'f', type: 'weather', x: 0, y: 0, w: 1, h: 1, config: {} };
     const { tab, plugin, view } = renderTab();
     vi.spyOn(view, 'reload').mockResolvedValue();
-    plugin.layout = { ...plugin.layout, responsiveMode: 'separate', preserved: { blocks: [future], mobileBlocks: [future], fields: {} } };
+    const voice = { id: 'v', type: 'voice-dictation' as const, x: 0, y: 0, w: 1, h: 2, config: { apiKey: 'test-key', apiKeyProvider: 'whisper' } };
+    plugin.layout = { ...plugin.layout, blocks: [voice], responsiveMode: 'separate', preserved: { blocks: [future], mobileBlocks: [future], fields: {} } };
     tab.display();
 
     clickButton(tab.containerEl, 'Copy to mobile');
@@ -217,6 +257,8 @@ describe('HomepageSettingTab Copy to mobile and a newer version (M58, after revi
 
     expect(plugin.layout.preserved?.mobileBlocks).toEqual([]);
     expect(plugin.layout.preserved?.blocks).toEqual([future]);
+    expect(plugin.layout.mobileBlocks[0].config).toEqual({});
+    expect(plugin.layout.blocks[0].config).toEqual({ apiKey: 'test-key', apiKeyProvider: 'whisper' });
     vi.restoreAllMocks();
   });
 });

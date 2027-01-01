@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { TFile, type App } from 'obsidian';
 import { RecentFilesBlock } from '../../src/blocks/RecentFilesBlock';
 import type { BlockInstance, IHomepagePlugin } from '../../src/types';
@@ -30,13 +30,19 @@ beforeEach(() => { document.body.empty(); });
 
 function mount(files: TFile[], config: Record<string, unknown> = {}) {
   const ws = recordingWorkspace();
-  const app = { vault: { getFiles: () => files, getMarkdownFiles: () => files, on: () => ({}) }, workspace: ws.workspace } as unknown as App;
+  const getMarkdownFiles = vi.fn(() => files);
+  let modify: (file: TFile) => void;
+  const on = (event: string, handler: (file: TFile) => void) => {
+    if (event === 'modify') modify = handler;
+    return {};
+  };
+  const app = { vault: { getFiles: () => files, getMarkdownFiles, on }, workspace: ws.workspace } as unknown as App;
   const instance: BlockInstance = { id: 'r', type: 'recent-files', x: 0, y: 0, w: 1, h: 3, config: { showTimestamp: false, ...config } };
   const el = document.body.createDiv();
   const block = new RecentFilesBlock(app, instance, {} as IHomepagePlugin);
   block.load();
   block.render(el);
-  return { ...ws, el };
+  return { ...ws, el, block, getMarkdownFiles, modify: (file: TFile) => modify(file) };
 }
 
 describe('RecentFilesBlock opening (M21, M65)', () => {
@@ -71,8 +77,21 @@ describe('RecentFilesBlock exclude folders (M68)', () => {
 });
 
 describe('RecentFilesBlock relative times (M84)', () => {
-  it('are refreshed while the homepage stays open', async () => {
-    const { vi } = await import('vitest');
+  it('updates the top timestamp after editing without scanning the vault again', () => {
+    vi.useFakeTimers();
+    try {
+      const file = tfile('a.md', Date.now() - 30 * 60_000);
+      const b = mount([file], { showTimestamp: true });
+      file.stat.mtime = Date.now();
+      b.modify(file);
+      vi.advanceTimersByTime(60_000);
+      expect(b.el.querySelector('.recent-file-time')?.textContent).toBe('a minute ago');
+      expect(b.getMarkdownFiles).toHaveBeenCalledTimes(1);
+      b.block.unload();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('are refreshed while the homepage stays open', () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date(2026, 9, 10, 12, 0, 0));

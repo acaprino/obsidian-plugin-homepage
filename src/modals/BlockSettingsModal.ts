@@ -28,7 +28,6 @@ const ACCENT_PRESETS = [
 
 export class BlockSettingsModal extends Modal {
   private draft: Record<string, unknown> = {};
-  private accentDirty = false;
   private gradDirty = false;
   private tabBodyEl: HTMLElement | null = null;
   private tabButtons: Map<BlockSettingsTab, HTMLElement> = new Map();
@@ -41,7 +40,7 @@ export class BlockSettingsModal extends Modal {
     app: App,
     private instance: BlockInstance,
     private block: BaseBlock,
-    private onSave: (config: Record<string, unknown>) => void,
+    private onSave: (config: Record<string, unknown>) => boolean | void,
   ) {
     super(app);
   }
@@ -57,7 +56,6 @@ export class BlockSettingsModal extends Modal {
     this.blockTitle = BlockRegistry.get(this.instance.type) ? blockTitle(this.instance.type) : '';
     this.defaultTitle = this.blockTitle || factory?.displayName || this.instance.type;
 
-    this.accentDirty = !!(typeof this.draft._accentColor === 'string' && this.draft._accentColor);
     const hasStart = typeof this.draft._gradientStart === 'string' && HEX_COLOR_RE.test(this.draft._gradientStart);
     const hasEnd = typeof this.draft._gradientEnd === 'string' && HEX_COLOR_RE.test(this.draft._gradientEnd);
     this.gradDirty = hasStart && hasEnd;
@@ -315,14 +313,13 @@ export class BlockSettingsModal extends Modal {
     accentRow.addColorPicker(cp => {
       cpRef = cp;
       cp.setValue(currentColor || '#888888')
-        .onChange(v => { this.draft._accentColor = v; this.accentDirty = true; this.refreshPreview(); });
+        .onChange(v => { this.draft._accentColor = v; this.refreshPreview(); });
     });
     accentRow.addExtraButton(btn =>
       btn.setIcon('x').setTooltip('Clear accent color').onClick(() => {
         // Seed the picker first: its setValue fires onChange (M10).
         cpRef?.setValue('#888888');
         this.draft._accentColor = '';
-        this.accentDirty = false;
         this.refreshPreview();
       }),
     );
@@ -339,7 +336,6 @@ export class BlockSettingsModal extends Modal {
       swatch.style.setProperty('--hp-swatch-bg', hex);
       swatch.addEventListener('click', () => {
         this.draft._accentColor = hex;
-        this.accentDirty = true;
         cpRef?.setValue(hex);
         this.refreshPreview();
       });
@@ -429,10 +425,7 @@ export class BlockSettingsModal extends Modal {
   }
 
   private commit(): void {
-    if (!this.accentDirty) this.draft._accentColor = '';
-    if (!this.gradDirty) { this.draft._gradientStart = ''; this.draft._gradientEnd = ''; }
-    this.onSave(this.draft);
-    this.close();
+    if (this.onSave(this.draft) !== false) this.close();
   }
 
   onClose(): void { this.contentEl.empty(); }

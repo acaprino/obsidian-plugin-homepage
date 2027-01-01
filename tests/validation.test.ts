@@ -173,6 +173,7 @@ describe('migrateBlockInstance', () => {
     });
     const cfg = migrated.config as Record<string, unknown>;
     expect(cfg.apiKey).toBe('sk-secret');
+    expect(cfg.apiKeyProvider).toBe('whisper');
     expect(cfg.language).toBe('en');
     expect(cfg.whisperApiKey).toBeUndefined();
     expect(cfg.whisperLanguage).toBeUndefined();

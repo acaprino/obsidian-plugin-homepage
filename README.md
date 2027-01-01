@@ -80,7 +80,13 @@ The **Voice Notes** block records audio in your browser and uploads it to a thir
 | **OpenAI Whisper** | `api.openai.com/v1/audio/transcriptions` | Raw audio blob + model + optional language hint | Your OpenAI API key in the `Authorization: Bearer ...` header |
 | **Google Gemini** | `generativelanguage.googleapis.com/v1beta/models/...:generateContent` | Base64-encoded audio + a transcription prompt + optional language hint | Your Google AI API key in the `x-goog-api-key` header |
 
-**API key storage:** the key is **encrypted at rest** (AES-GCM-256) in `<vault>/.obsidian/plugins/homepage-blocks/data.json` using a non-extractable key that stays on the device where you entered it (in the browser's IndexedDB). A synced `data.json` (Obsidian Sync, iCloud, Dropbox, git, ...) therefore carries only ciphertext that **other devices cannot decrypt**: there the block shows *API key unavailable on this device*, and the stored key is left untouched for the device that saved it. Entering a key on another device replaces the stored one for every device that shares that block; in **Separate** responsive mode, desktop and mobile blocks keep their own keys. Update the plugin on every device that syncs the vault: older versions clear a key they cannot read, which erases it for the other devices too. On the rare platform without WebCrypto, the plugin falls back to plaintext (with a refuse-to-downgrade guard that never overwrites existing ciphertext). Treat the key like any secret regardless, since the ciphertext still travels with your synced vault. When you **Export layout** the key is stripped from the exported JSON.
+**Update the plugin on every device that syncs your vault before switching providers.** Older versions can send a saved key to the wrong service or remove a key they cannot read.
+
+**Switching providers** clears the field and disables recording until you enter a key for the selected service. Switching back restores the original key if you have not replaced it. Each block holds one key. In **Separate** mode, desktop and mobile blocks have independent keys.
+
+**Key storage** uses AES-GCM-256 in `<vault>/.obsidian/plugins/homepage-blocks/data.json`. The non-extractable device key stays in IndexedDB. Other devices keep the encrypted value and show *API key unavailable on this device*. Entering a replacement changes the key for all devices sharing that block. Layout exports omit keys.
+
+If encryption fails, the new key stays in memory and the plugin warns you. The next save retries. Until it succeeds, restarting restores the previous encrypted key or leaves the field empty. If the plugin cannot read the previous file, it skips the write.
 
 **Note template:** `{{transcript}}` is filled in only where it sits in plain text: its paragraph (the text since the last blank line before it) must hold no HTML, no link or image target, no reference definition and no CSS `url(`, and it must not be inside a `<style>` or `<svg>` element. Otherwise the template is ignored for that note, which then holds the transcript alone, so an imported template cannot send your dictation to a remote address. A template without `{{transcript}}` gets the transcript below it.
 
@@ -88,7 +94,9 @@ The **Voice Notes** block records audio in your browser and uploads it to a thir
 
 **Size limit:** recording stops by itself, with a notice, just below the provider's upload limit: at 23 MB for OpenAI (limit 25 MB) and 13 MB for Gemini (limit 14.5 MB of audio, its 20 MB request limit less the base64 overhead), so the recording can still be sent.
 
-**Failed transcriptions:** when a transcription fails, times out or returns no text (for Gemini, with the reason it gave), the recording is not lost, even if the homepage was closed or reloaded while it waited: the audio is saved where Obsidian keeps attachments (**Settings → Files and links → Default location for new attachments**), with a note in the destination folder that names the reason and embeds the audio, so you can listen to it or transcribe it again. A destination folder that cannot be used (one with `..`) puts that note in the vault root instead of losing the recording.
+**Stop** confirms the recording. You can close or reload the homepage while the plugin finishes transcription and saves the note. Keep Obsidian running until the save finishes. Closing the homepage while still recording cancels the recording without uploading it.
+
+**Recovery** runs if transcription fails, times out or returns no text. The plugin tries to save the audio in Obsidian’s attachment location and embed it in a note with the failure reason. If the destination folder is unavailable, it tries the vault root. If transcription succeeded but saving the note failed, the plugin tries to recover both the transcript and audio there, using your attachment settings. A notice lists the files saved or warns you if recovery failed.
 
 **Destination folder:** an existing folder is found whatever its letter case, and a missing one is created.
 

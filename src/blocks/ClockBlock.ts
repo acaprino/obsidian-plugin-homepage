@@ -1,4 +1,5 @@
-import { Setting, moment } from 'obsidian';
+import { Setting } from 'obsidian';
+import { moment } from '../utils/moment';
 import { BaseBlock } from './BaseBlock';
 
 type ClockStyle = 'minimal' | 'centered' | 'large' | 'accent';

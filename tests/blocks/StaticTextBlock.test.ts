@@ -120,6 +120,17 @@ describe('StaticTextBlock inline edit', () => {
 });
 
 describe('StaticTextBlock draft when the block is unloaded', () => {
+  it('lets a pending save finish without rendering again after unload', async () => {
+    const { el, block, plugin } = mount('old text');
+    await settle();
+    editAndSave(el, 'new text');
+    block.unload();
+    await settle();
+
+    expect(plugin.layout.blocks[0].config.content).toBe('new text');
+    expect(el.querySelector('.static-text-content')?.textContent).toBe('old text');
+  });
+
   it('keeps an open draft, e.g. when edit mode starts or the tab closes (M4)', async () => {
     const { el, plugin, block } = mount('old text');
     await settle();
@@ -195,6 +206,16 @@ describe('StaticTextBlock links', () => {
 });
 
 describe('StaticTextBlock render failures (R5)', () => {
+  it('leaves the container alone when Markdown rendering fails after unload', async () => {
+    const renderer = vi.spyOn(MarkdownRenderer, 'render').mockRejectedValueOnce(new Error('late failure'));
+    try {
+      const { el, block } = mount('old text');
+      block.unload();
+      await settle();
+      expect(el.querySelector('.block-error-hint')).toBeNull();
+    } finally { renderer.mockRestore(); }
+  });
+
   it('shows an error hint when the saved text cannot be rendered', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const { el } = mount('old text');

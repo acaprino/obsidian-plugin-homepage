@@ -276,7 +276,7 @@ var Utils = class _Utils {
       return hit;
     for (const n of g.engine.nodes) {
       if (n.subGrid) {
-        const nested = _Utils.findInGrid(n.subGrid, id);
+        const nested = _Utils.findInGrid(n.subGrid, id, recursive);
         if (nested)
           return nested;
       }
@@ -296,7 +296,6 @@ var Utils = class _Utils {
    * Utils.toBool('no');    // false
    * Utils.toBool('1');     // true
    */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   static toBool(v) {
     if (typeof v === "boolean") {
       return v;
@@ -549,6 +548,32 @@ var Utils = class _Utils {
     const h = window.innerHeight || document.documentElement.clientHeight;
     return { top: 0, bottom: h };
   }
+  /** width of a classic vertical scrollbar, 0 for overlay ones #2945 */
+  static scrollbarWidth() {
+    const w = window.innerWidth - document.documentElement.clientWidth;
+    if (w > 0)
+      return w;
+    const probe = document.createElement("div");
+    _Utils.addElStyles(probe, { position: "absolute", top: "-9999px", width: "100px", height: "100px", overflow: "scroll" });
+    document.body.appendChild(probe);
+    const sb = probe.offsetWidth - probe.clientWidth;
+    probe.remove();
+    return sb;
+  }
+  /** @internal true if any parent of the element, or the page, can scroll (vertically or horizontally) - used to decide
+   * if a touch should wait before dragging so a swipe can scroll instead #3490 */
+  static canScroll(el) {
+    const scrolls = (e, axis) => {
+      const o = getComputedStyle(e)[`overflow${axis}`];
+      return (o === "auto" || o === "scroll") && (axis === "Y" ? e.scrollHeight > e.clientHeight : e.scrollWidth > e.clientWidth);
+    };
+    for (let p = el.parentElement; p; p = p.parentElement ?? p.getRootNode().host) {
+      if (scrolls(p, "X") || scrolls(p, "Y"))
+        return true;
+    }
+    const doc = document.scrollingElement || document.documentElement;
+    return doc.scrollHeight > doc.clientHeight || doc.scrollWidth > doc.clientWidth;
+  }
   /** @internal returns the passed element if vertically scrollable, else the closest parent that will, up to the entire document scrolling element */
   static getScrollElement(el) {
     if (!el)
@@ -598,7 +623,23 @@ var Utils = class _Utils {
     if (obj instanceof Array) {
       return [...obj];
     }
+    if (obj instanceof Date) {
+      return new Date(obj);
+    }
+    if (obj instanceof Map) {
+      return new Map(obj);
+    }
+    if (obj instanceof Set) {
+      return new Set(obj);
+    }
     return { ...obj };
+  }
+  /** true for plain `{}` objects (or Object.create(null)) - not arrays, Date, Map, Set or class instances */
+  static isPlainObject(obj) {
+    if (obj === null || typeof obj !== "object")
+      return false;
+    const proto = Object.getPrototypeOf(obj);
+    return proto === Object.prototype || proto === null;
   }
   /**
    * Recursive clone version that returns a full copy, checking for nested objects and arrays ONLY.
@@ -606,6 +647,9 @@ var Utils = class _Utils {
    */
   static cloneDeep(obj) {
     const skipFields = ["parentGrid", "el", "grid", "subGrid", "engine"];
+    if (obj !== null && typeof obj === "object" && !Array.isArray(obj) && !_Utils.isPlainObject(obj) && !(obj instanceof Date) && !(obj instanceof Map) && !(obj instanceof Set)) {
+      return obj;
+    }
     const ret = _Utils.clone(obj);
     for (const key in ret) {
       if (Object.prototype.hasOwnProperty.call(ret, key) && typeof ret[key] === "object" && key.substring(0, 2) !== "__" && !skipFields.find((k) => k === key)) {
@@ -704,9 +748,11 @@ var Utils = class _Utils {
     const transformValues = transformReference.getBoundingClientRect();
     parent.removeChild(transformReference);
     transformReference.remove();
+    const xScale = transformValues.width ? probeSize / transformValues.width : 1;
+    const yScale = transformValues.height ? probeSize / transformValues.height : 1;
     return {
-      xScale: probeSize / transformValues.width,
-      yScale: probeSize / transformValues.height,
+      xScale,
+      yScale,
       xOffset: transformValues.left,
       yOffset: transformValues.top
     };
@@ -728,6 +774,10 @@ var Utils = class _Utils {
 
 // node_modules/gridstack/dist/gridstack-engine.js
 var GridStackEngine = class _GridStackEngine {
+  /** @internal largest column count that has a cached layout (0 if none) */
+  get _maxCachedColumn() {
+    return Math.max((this._layouts?.length || 1) - 1, 0);
+  }
   constructor(opts = {}) {
     this.addedNodes = [];
     this.removedNodes = [];
@@ -893,14 +943,14 @@ var GridStackEngine = class _GridStackEngine {
       }
       const r2 = n._rect;
       let yOver = Number.MAX_VALUE, xOver = Number.MAX_VALUE;
-      if (r0.y < r2.y) {
+      if (r0.y + r0.h <= r2.y) {
         yOver = (r.y + r.h - r2.y) / r2.h;
-      } else if (r0.y + r0.h > r2.y + r2.h) {
+      } else if (r0.y >= r2.y + r2.h) {
         yOver = (r2.y + r2.h - r.y) / r2.h;
       }
-      if (r0.x < r2.x) {
+      if (r0.x + r0.w <= r2.x) {
         xOver = (r.x + r.w - r2.x) / r2.w;
-      } else if (r0.x + r0.w > r2.x + r2.w) {
+      } else if (r0.x >= r2.x + r2.w) {
         xOver = (r2.x + r2.w - r.x) / r2.w;
       }
       const over = Math.min(xOver, yOver);
@@ -1086,6 +1136,10 @@ var GridStackEngine = class _GridStackEngine {
    * engine.mode = 'list';  // continuous sequential reflow
    */
   set mode(val) {
+    if (this.batchMode) {
+      this._prevMode = val;
+      return;
+    }
     if (this._mode === val)
       return;
     this._mode = val || "top";
@@ -1558,6 +1612,7 @@ var GridStackEngine = class _GridStackEngine {
     });
     if (!clonedNode)
       return false;
+    clone._hasLocked = this._hasLocked;
     const canMove = clone.moveNode(clonedNode, o) && clone.getRow() <= Math.max(this.getRow(), this.maxRow);
     if (!canMove && !o.resizing && o.collide && !node._isExternal) {
       const collide = o.collide.el?.gridstackNode;
@@ -1590,6 +1645,7 @@ var GridStackEngine = class _GridStackEngine {
         return { ...n2 };
       })
     });
+    clone._hasLocked = this._hasLocked;
     const n = { ...node };
     this.cleanupNode(n);
     delete n.el;
@@ -2055,6 +2111,11 @@ function cancelDelayedTouchStart(target, onMove, onEnd) {
   cancelPendingTouchDrag();
 }
 function cancelPendingTouchDrag() {
+  if (DDTouch.arming) {
+    DDTouch.arming.el.classList.remove(DDTouch.arming.cls);
+    DDTouch.arming.el.style.removeProperty("--gs-touch-delay");
+    delete DDTouch.arming;
+  }
   if (DDTouch.touchDelayTimer) {
     window.clearTimeout(DDTouch.touchDelayTimer);
     delete DDTouch.touchDelayTimer;
@@ -2068,9 +2129,18 @@ function simulateMouseEvent(e, simulatedType) {
     e.preventDefault();
   Utils.simulateMouseEvent(e.changedTouches[0], simulatedType);
 }
-function touchstart(e) {
+function startTouch(e) {
+  DDTouch.touchHandled = true;
+  suppressContextMenu();
+  simulateMouseEvent(e, "mousedown");
+}
+function touchstart(e, delay = touchDragDelay, arming) {
   if (DDTouch.touchHandled)
     return;
+  if (DDTouch.touchDelayTimer)
+    return;
+  if (delay <= 0)
+    return startTouch(e);
   const target = e.currentTarget;
   const startX = e.touches[0].clientX;
   const startY = e.touches[0].clientY;
@@ -2083,14 +2153,17 @@ function touchstart(e) {
   target.addEventListener("touchmove", onMove, { passive: true });
   target.addEventListener("touchend", onEnd, { passive: true });
   target.addEventListener("touchcancel", onEnd, { passive: true });
+  if (arming) {
+    arming.el.style.setProperty("--gs-touch-delay", `${delay}ms`);
+    arming.el.classList.add(arming.cls);
+    DDTouch.arming = arming;
+  }
   DDTouch.touchDelayTimer = window.setTimeout(() => {
     cancelDelayedTouchStart(target, onMove, onEnd);
-    DDTouch.touchHandled = true;
     DDTouch.wasDelayed = true;
-    suppressContextMenu();
-    simulateMouseEvent(e, "mousedown");
+    startTouch(e);
     delete DDTouch.wasDelayed;
-  }, touchDragDelay);
+  }, delay);
 }
 function touchmove(e) {
   if (!DDTouch.touchHandled)
@@ -2119,6 +2192,7 @@ var DDResizableHandle = class _DDResizableHandle {
     this._mouseMove = this._mouseMove.bind(this);
     this._mouseUp = this._mouseUp.bind(this);
     this._keyEvent = this._keyEvent.bind(this);
+    this._touchStart = this._touchStart.bind(this);
     this._init();
   }
   /** @internal */
@@ -2139,7 +2213,7 @@ var DDResizableHandle = class _DDResizableHandle {
     this.el.classList.add(`${_DDResizableHandle.prefix}${this.dir}`);
     this.el.addEventListener("mousedown", this._mouseDown);
     if (isTouch) {
-      this.el.addEventListener("touchstart", touchstart);
+      this.el.addEventListener("touchstart", this._touchStart);
     }
     return this;
   }
@@ -2150,12 +2224,16 @@ var DDResizableHandle = class _DDResizableHandle {
     cancelPendingTouchDrag();
     this.el.removeEventListener("mousedown", this._mouseDown);
     if (isTouch) {
-      this.el.removeEventListener("touchstart", touchstart);
+      this.el.removeEventListener("touchstart", this._touchStart);
     }
     if (!this.option.element) {
       this.host.removeChild(this.el);
     }
     return this;
+  }
+  /** @internal touchstart with our own wait before resizing */
+  _touchStart(e) {
+    touchstart(e, this.option.touchDelay?.() ?? 0, { el: this.el, cls: "ui-resizable-arming" });
   }
   /** @internal called on mouse down on us: capture move on the entire document (mouse might not stay on us) until we release the mouse */
   _mouseDown(e) {
@@ -2390,8 +2468,7 @@ var DDResizable = class _DDResizable extends DDBaseImplement {
     return this;
   }
   /** @internal */
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  _mouseOver(e) {
+  _mouseOver() {
     if (DDManager.overResizeElement || DDManager.dragElement)
       return;
     DDManager.overResizeElement = this;
@@ -2399,8 +2476,7 @@ var DDResizable = class _DDResizable extends DDBaseImplement {
       this.el.classList.remove("ui-resizable-autohide");
   }
   /** @internal */
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  _mouseOut(e) {
+  _mouseOut() {
     if (DDManager.overResizeElement !== this)
       return;
     delete DDManager.overResizeElement;
@@ -2410,6 +2486,7 @@ var DDResizable = class _DDResizable extends DDBaseImplement {
   _setupHandlers() {
     this.handlers = (this.option.handles ?? "se").split(",").map((dir) => dir.trim()).map((dir) => new DDResizableHandle(this.el, dir, {
       element: this.option.element,
+      touchDelay: () => this.option.touchDelay,
       start: (event) => this._resizeStart(event),
       stop: (event) => this._resizeStop(event),
       move: (event) => this._resizing(event, dir)
@@ -2672,16 +2749,26 @@ var DDDroppable = class _DDDroppable extends DDBaseImplement {
       this.option.out(ev, this._ui(DDManager.dragElement));
     }
     this.triggerEvent("dropout", ev);
+    this.el.classList.remove("ui-droppable-over");
     if (DDManager.dropElement === this) {
       delete DDManager.dropElement;
     }
   }
-  /** @internal fraction (0-1) of the smaller box that is covered by the intersection of the two */
+  /**
+   * @internal how much (0-1) the two boxes overlap, each way by the smaller of their sides there - so a tall narrow item
+   * spanning a short wide sub-grid's whole height is all over it (as much as can fit) rather than stuck at their height ratio.
+   * Same as the part of the smaller box covered, when one box is no bigger than the other either way.
+   */
   static overlap(a, b) {
     const w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
     const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
-    const area = Math.min(a.width * a.height, b.width * b.height);
-    return w > 0 && h > 0 && area > 0 ? w * h / area : 0;
+    const sw = Math.min(a.width, b.width), sh = Math.min(a.height, b.height);
+    return w > 0 && h > 0 && sw > 0 && sh > 0 ? w / sw * (h / sh) : 0;
+  }
+  /** @internal if a's center is inside b, away from its edges (see hiddenEdge) */
+  static inMiddle(a, b) {
+    const x = a.left + a.width / 2, y = a.top + a.height / 2, m = Math.min(b.width, b.height) * _DDDroppable.hiddenEdge;
+    return x > b.left + m && x < b.right - m && y > b.top + m && y < b.bottom - m;
   }
   /** @internal the closest droppable above us (the parent grid when we're a sub-grid) */
   parentDroppable() {
@@ -2740,6 +2827,7 @@ DDDroppable.byEventEl = /* @__PURE__ */ new WeakMap();
 DDDroppable.enterOver = { grid: 0.5, sub: 0.75, trash: 0.5 };
 DDDroppable.stayOver = { grid: 0.25, sub: 0.5, trash: 0.4 };
 DDDroppable.switchBy = 0.2;
+DDDroppable.hiddenEdge = 0.25;
 
 // node_modules/gridstack/dist/dd-draggable.js
 var skipMouseDown = 'input,textarea,button,select,option,[contenteditable="true"],.ui-resizable-handle';
@@ -2811,6 +2899,7 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
     this._mouseMove = this._mouseMove.bind(this);
     this._mouseUp = this._mouseUp.bind(this);
     this._keyEvent = this._keyEvent.bind(this);
+    this._touchStart = this._touchStart.bind(this);
     this.enable();
   }
   /** return all handles omitting other nested `.grid-stack-item` children (in case node.subGrid isn't set for some reason) */
@@ -2853,7 +2942,7 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
     this.dragEls.forEach((dragEl) => {
       dragEl.addEventListener("mousedown", this._mouseDown);
       if (isTouch) {
-        dragEl.addEventListener("touchstart", touchstart);
+        dragEl.addEventListener("touchstart", this._touchStart);
       }
     });
     this.el.classList.remove("ui-draggable-disabled");
@@ -2866,7 +2955,7 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
     this.dragEls.forEach((dragEl) => {
       dragEl.removeEventListener("mousedown", this._mouseDown);
       if (isTouch) {
-        dragEl.removeEventListener("touchstart", touchstart);
+        dragEl.removeEventListener("touchstart", this._touchStart);
       }
     });
     if (!forDestroy)
@@ -2922,6 +3011,22 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
     }
     return void 0;
   }
+  /** @internal true if the event is on something that handles its own press (button, input...) or is excluded by `cancel` - no drag from there */
+  _skipTarget(e) {
+    const skipEl = e.target.closest(skipMouseDown);
+    if (skipEl && !this.dragEls.some((el) => el === e.target || el === skipEl))
+      return true;
+    return !!(this.option.cancel && this._matchInPath(e, this.option.cancel));
+  }
+  /** @internal touchstart with our own wait before dragging */
+  _touchStart(e) {
+    if (this._skipTarget(e))
+      return;
+    let delay = this.option.touchDelay;
+    if (delay === void 0)
+      delay = Utils.canScroll(this.el) ? void 0 : 0;
+    touchstart(e, delay, { el: this.el, cls: "ui-draggable-arming" });
+  }
   /** @internal call when mouse goes down before a dragstart happens */
   _mouseDown(e) {
     if (e.isTrusted) {
@@ -2934,13 +3039,8 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
       return true;
     if (e.button !== 0)
       return true;
-    const skipEl = e.target.closest(skipMouseDown);
-    if (skipEl && !this.dragEls.some((el) => el === e.target || el === skipEl))
+    if (this._skipTarget(e))
       return true;
-    if (this.option.cancel) {
-      if (this._matchInPath(e, this.option.cancel))
-        return true;
-    }
     this.mouseDownEvent = e;
     delete this.dragging;
     delete DDManager.dragElement;
@@ -2955,6 +3055,8 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
       this._touchTarget.addEventListener("touchend", touchend);
       this._touchTarget.addEventListener("touchcancel", touchend);
     }
+    if (!DDTouch.touchHandled)
+      document.documentElement.classList.add("gs-cursor-grab");
     if (DDTouch.wasDelayed) {
       this.el.classList.add("ui-draggable-armed");
     }
@@ -2983,7 +3085,41 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
   _overlap(drop, rect) {
     if (drop.eventEl !== drop.el && drop.eventEl.getAnimations?.().some((a) => "transitionProperty" in a))
       return void 0;
-    return DDDroppable.overlap(rect, drop.eventEl.getBoundingClientRect());
+    const b = drop.eventEl.getBoundingClientRect();
+    if (drop.el.checkVisibility?.() === false)
+      return DDDroppable.inMiddle(rect, b) ? 1 : 0;
+    return DDDroppable.overlap(rect, b);
+  }
+  /** @internal what's measured against drop targets (screen px): the grabbed handle (see _getHandleBox), the widget, else the cursor */
+  _dropShape(e) {
+    const s = this.helper?.getBoundingClientRect();
+    if (!s?.width || !s.height)
+      return { left: e.clientX, top: e.clientY, right: e.clientX + 1, bottom: e.clientY + 1, width: 1, height: 1 };
+    const b = this._handleBox;
+    if (!b)
+      return s;
+    const left = s.left + b.left, top = s.top + b.top;
+    return { left, top, width: b.width, height: b.height, right: left + b.width, bottom: top + b.height };
+  }
+  /**
+   * @internal the grabbed handle's spot in the widget (px), so a widget dragged by a header goes where that is rather than mostly
+   * past an edge. Grown to at least minDropShape of the widget each way (a tiny handle isn't much to hit), kept inside it.
+   */
+  _getHandleBox() {
+    const target = this.mouseDownEvent?.target;
+    const handle = target && this.dragEls.find((h2) => h2 !== this.el && h2.contains(target));
+    if (!handle)
+      return void 0;
+    const i = this.el.getBoundingClientRect(), h = handle.getBoundingClientRect();
+    if (!h.width || !h.height)
+      return void 0;
+    const fit = (start, size, max) => {
+      const s = Math.min(max, Math.max(size, max * _DDDraggable.minDropShape));
+      return [Math.max(0, Math.min(max - s, start - (s - size) / 2)), s];
+    };
+    const [left, width] = fit(h.left - i.left, h.width, i.width);
+    const [top, height] = fit(h.top - i.top, h.height, i.height);
+    return { left, top, width, height };
   }
   /**
    * Which grid (or trash) we're over goes by how much of the item is over it rather than where the cursor is, which depends on
@@ -2994,8 +3130,7 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
    * more of it over that one than ours (switchBy).
    */
   _checkDropTarget(e) {
-    const shape = this.helper?.getBoundingClientRect();
-    const rect = shape?.width && shape.height ? shape : { left: e.clientX, top: e.clientY, right: e.clientX + 1, bottom: e.clientY + 1, width: 1, height: 1 };
+    const rect = this._dropShape(e);
     const cur = DDManager.dropElement;
     const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
     let el = document.elementFromPoint?.(x, y);
@@ -3057,7 +3192,13 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
       this.dragging = true;
       Utils.pauseIframePointerEvents(true);
       this.el.classList.remove("ui-draggable-armed");
+      const root = document.documentElement.classList;
+      if (root.contains("gs-cursor-grab")) {
+        root.remove("gs-cursor-grab");
+        root.add("gs-cursor-grabbing");
+      }
       DDManager.dragElement = this;
+      this._handleBox = this._getHandleBox();
       const grid = this.el.gridstackNode?.grid;
       if (grid) {
         DDManager.dropElement = grid.el.ddElement?.ddDroppable;
@@ -3085,8 +3226,12 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
   }
   /** @internal call when the mouse gets released to drop the item at current location */
   _mouseUp(e) {
+    const n = this.el.gridstackNode;
+    if (this.dragging && e !== this.mouseDownEvent && n?._temporaryRemoved && !n._isAboutToRemove && !n._isExternal)
+      return this._cancelDrag();
     this._stopScrolling();
     this.el.classList.remove("ui-draggable-armed");
+    document.documentElement.classList.remove("gs-cursor-grab", "gs-cursor-grabbing");
     document.removeEventListener("mousemove", this._mouseMove, true);
     document.removeEventListener("mouseup", this._mouseUp, true);
     if (isTouch && this._touchTarget) {
@@ -3102,10 +3247,15 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
       document.removeEventListener("keydown", this._keyEvent);
       document.removeEventListener("scroll", this._updateCBDrift, true);
       this._cbDrift = { dx: 0, dy: 0 };
+      delete this._handleBox;
+      DDManager.dropElement?.el.classList.remove("ui-droppable-over");
       if (DDManager.dropElement?.el === this.el.parentElement) {
         delete DDManager.dropElement;
       }
       this.helperContainment.style.position = this.parentOriginStylePosition || null;
+      const el = this.el;
+      const from = this.helper === el && !el.gridstackNode?._isAboutToRemove ? el.getBoundingClientRect() : void 0;
+      const back = e === this.mouseDownEvent;
       if (this.helper && this.helper !== this.el)
         this.helper.remove();
       this._removeHelperStyle();
@@ -3117,6 +3267,8 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
       if (DDManager.dropElement) {
         DDManager.dropElement.drop(e);
       }
+      if (from)
+        _DDDraggable._offsetDrop(el, from, back);
     }
     delete this.helper;
     delete this.mouseDownEvent;
@@ -3132,23 +3284,20 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
     const n = this.el.gridstackNode;
     const grid = n?.grid || DDManager.dropElement?.el?.gridstack;
     if (e.key === "Escape") {
-      if (n && n._origRotate) {
-        n._orig = n._origRotate;
-        delete n._origRotate;
-      }
-      grid?.cancelDrag();
-      this._mouseUp(this.mouseDownEvent);
+      this._cancelDrag();
     } else if (n && grid && (e.key === "r" || e.key === "R")) {
       if (!Utils.canBeRotated(n))
         return;
       n._origRotate = n._origRotate || { ...n._orig };
       delete n._moving;
+      const animate = grid.opts.animate;
       grid.setAnimation(false).rotate(n.el, {
         top: -this.dragOffset.offsetTop,
         left: -this.dragOffset.offsetX
-      }).setAnimation();
+      }).setAnimation(animate);
       n._moving = true;
       this.dragOffset = this._getDragOffset(this.lastDrag, n.el, this.helperContainment);
+      this._handleBox = this._getHandleBox();
       this.helper.style.width = this.dragOffset.width + "px";
       this.helper.style.height = this.dragOffset.height + "px";
       Utils.swap(n._orig, "w", "h");
@@ -3156,8 +3305,20 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
       this._mouseMove(this.lastDrag);
     }
   }
+  /** @internal cancel the drag (Esc, or let go outside any grid): put everything back to before it started */
+  _cancelDrag() {
+    const n = this.el.gridstackNode;
+    const grid = n?.grid || DDManager.dropElement?.el?.gridstack;
+    if (n && n._origRotate) {
+      n._orig = n._origRotate;
+      delete n._origRotate;
+    }
+    grid?.cancelDrag();
+    this._mouseUp(this.mouseDownEvent);
+  }
   /** @internal create a clone copy (or user defined method) of the original drag item if set */
   _createHelper() {
+    _DDDraggable.dropEnd.get(this.el)?.land();
     let helper = this.el;
     if (typeof this.option.helper === "function") {
       helper = this.option.helper(this.el);
@@ -3202,10 +3363,80 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
       helper.style.transition = originStyle[idxOf] = "none";
       const hStyle = helper.style;
       _DDDraggable.originStyleProp.forEach((prop, i) => hStyle[prop] = originStyle[i] || null);
-      setTimeout(() => helper.style.transition = transition || "", 50);
+      setTimeout(() => {
+        helper.style.transition = transition || "";
+        _DDDraggable._animateDrop(helper);
+      }, 50);
     }
     delete this.dragElementOriginStyle;
     return this;
+  }
+  /**
+   * @internal show a dropped item back where it was let go of (by a transform, as it already landed), until _animateDrop() glides it
+   * in. Comparing screen rects works whether it went back, moved to a new cell or another grid, and avoids the offset we'd get
+   * animating left/top from 'fixed' back to 'absolute' #3306
+   */
+  static _offsetDrop(el, from, back) {
+    if (!el.isConnected || el.style.transform)
+      return;
+    const to = el.getBoundingClientRect();
+    if (!to.width || !to.height)
+      return;
+    const w = el.offsetWidth, h = el.offsetHeight;
+    const dx = (from.left - to.left) * w / to.width;
+    const dy = (from.top - to.top) * h / to.height;
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1)
+      return;
+    const style = el.style;
+    const props = ["position", "left", "right", "top", "width", "height"];
+    const orig = props.map((p) => style[p]);
+    const t = Utils.getValuesFromTransformedElement(el.parentElement);
+    Object.assign(el.style, {
+      position: "fixed",
+      right: "",
+      width: w + "px",
+      height: h + "px",
+      left: (to.left - t.xOffset) * t.xScale + "px",
+      top: (to.top - t.yOffset) * t.yScale + "px"
+    });
+    const ours = props.map((p) => style[p]);
+    el.style.transform = `translate(${dx}px, ${dy}px)`;
+    el.classList.add("ui-draggable-dropping");
+    _DDDraggable.dropEnd.set(el, { ms: _DDDraggable.dropGlide * (back ? 2 : 1), land: () => {
+      const transition = el.style.transition;
+      el.style.transition = "none";
+      props.forEach((p, i) => {
+        if (style[p] === ours[i])
+          style[p] = orig[i];
+      });
+      el.style.transform = "";
+      el.classList.remove("ui-draggable-dropping");
+      void el.offsetHeight;
+      el.style.transition = transition;
+      _DDDraggable.dropEnd.delete(el);
+    } });
+  }
+  /** @internal glide a dropped item (see _offsetDrop) to where it landed, no slower than the item's own CSS transitions (none when animate:false) */
+  static _animateDrop(el) {
+    const drop = _DDDraggable.dropEnd.get(el);
+    if (!drop)
+      return;
+    const { land } = drop;
+    const ms = Math.min(drop.ms, Math.max(0, ...getComputedStyle(el).transitionDuration.split(",").map((d) => (parseFloat(d) || 0) * (d.trim().endsWith("ms") ? 1 : 1e3))));
+    if (!ms || !el.isConnected)
+      return land();
+    const style = el.style;
+    const transition = style.transition;
+    const ours = style.transition = `transform ${ms}ms`;
+    style.transform = "";
+    const done = () => {
+      window.clearTimeout(timer);
+      if (style.transition === ours)
+        style.transition = transition;
+      land();
+    };
+    const timer = window.setTimeout(done, ms);
+    _DDDraggable.dropEnd.set(el, { ms, land: done });
   }
   /** @internal updates the top/left position to follow the mouse */
   _dragFollow(e) {
@@ -3335,6 +3566,9 @@ var DDDraggable = class _DDDraggable extends DDBaseImplement {
   }
 };
 DDDraggable.originStyleProp = ["width", "height", "transform", "transform-origin", "transition", "pointerEvents", "position", "left", "right", "top", "minWidth", "willChange"];
+DDDraggable.dropEnd = /* @__PURE__ */ new WeakMap();
+DDDraggable.dropGlide = 100;
+DDDraggable.minDropShape = 0.1;
 DDDraggable.autoScrollBand = 0.08;
 DDDraggable.autoScrollBandMin = 30;
 DDDraggable.autoScrollMinRatio = 0.4;
@@ -3707,19 +3941,7 @@ var GridStack = class _GridStack {
     if (opts.alwaysShowResizeHandle !== void 0) {
       opts._alwaysShowResizeHandle = opts.alwaysShowResizeHandle;
     }
-    const resp = opts.columnOpts;
-    if (resp) {
-      const bk = resp.breakpoints;
-      if (!resp.columnWidth && !bk?.length) {
-        delete opts.columnOpts;
-      } else {
-        if (bk && bk.length > 1) {
-          bk.sort((a, b) => (b.w || 0) - (a.w || 0));
-          delete resp.columnWidth;
-        }
-        resp.columnMax ?? (resp.columnMax = 12);
-      }
-    }
+    this._initColumnOpts();
     const defaults = {
       ...Utils.cloneDeep(gridDefaults),
       column: Utils.toNumber(el.getAttribute("gs-column")) || gridDefaults.column,
@@ -3797,9 +4019,20 @@ var GridStack = class _GridStack {
     if (opts.auto) {
       this.batchUpdate();
       this.engine._loading = true;
-      this.getGridItems().forEach((el2) => this._prepareElement(el2));
+      const nodes = this.getGridItems().map((el2) => {
+        const n = { ...this._readAttr(el2), el: el2 };
+        n.w = n.w || n.minW || 1;
+        n.h = n.h || n.minH || 1;
+        return n;
+      });
+      const fit = this._fitColumn(nodes);
+      if (fit)
+        this.engine.skipCacheUpdate = this._ignoreLayoutsNodeChange = true;
+      (fit || nodes).forEach((n) => this._prepareElement(n.el, false, n));
       delete this.engine._loading;
       this.batchUpdate(false);
+      delete this._ignoreLayoutsNodeChange;
+      delete this.engine.skipCacheUpdate;
     }
     if (opts.children) {
       const children = opts.children;
@@ -3815,6 +4048,22 @@ var GridStack = class _GridStack {
     this._setupRemoveDrop();
     this._setupAcceptWidget();
     this._updateResizeEvent();
+  }
+  /** cleanup responsive opts (must have columnWidth | breakpoints) then sort breakpoints by size (so we can match during resize) */
+  _initColumnOpts() {
+    const resp = this.opts.columnOpts;
+    if (!resp)
+      return;
+    const bk = resp.breakpoints;
+    if (!resp.columnWidth && !bk?.length) {
+      delete this.opts.columnOpts;
+    } else {
+      if (bk && bk.length > 1) {
+        bk.sort((a, b) => (b.w || 0) - (a.w || 0));
+        delete resp.columnWidth;
+      }
+      resp.columnMax ?? (resp.columnMax = 12);
+    }
   }
   _updateColumnVar(opts = this.opts) {
     this.el.classList.add("gs-" + opts.column);
@@ -3919,17 +4168,26 @@ var GridStack = class _GridStack {
       subGridTemplate = grid.opts?.subGridOpts;
       grid = grid.parentGridNode?.grid;
     }
+    const subOpts = { ...subGridTemplate || {}, ...ops || node.subGridOpts || {} };
+    const parentOpts = { ...this.opts, ...this._getMargins() };
+    delete parentOpts.marginUnit;
+    if (subOpts.margin !== void 0) {
+      delete parentOpts.marginTop;
+      delete parentOpts.marginRight;
+      delete parentOpts.marginBottom;
+      delete parentOpts.marginLeft;
+    }
+    if (subOpts.cellHeight !== void 0)
+      delete parentOpts.cellHeightUnit;
     ops = Utils.cloneDeep({
-      // by default sub-grid inherit from us | parent, other than id, children, etc...
-      ...this.opts,
+      ...parentOpts,
       id: void 0,
       children: void 0,
       column: "auto",
       columnOpts: void 0,
       layout: "list",
       subGridOpts: void 0,
-      ...subGridTemplate || {},
-      ...ops || node.subGridOpts || {}
+      ...subOpts
     });
     node.subGridOpts = ops;
     let autoColumn = false;
@@ -4048,7 +4306,8 @@ var GridStack = class _GridStack {
       delete n.el;
     });
     if (saveGridOpt) {
-      const o = Utils.cloneDeep(this.opts);
+      const o = { ...Utils.cloneDeep(this.opts), ...this._getMargins() };
+      delete o.marginUnit;
       if (o.marginBottom === o.marginTop && o.marginRight === o.marginLeft && o.marginTop === o.marginRight) {
         o.margin = o.marginTop;
         delete o.marginTop;
@@ -4061,6 +4320,8 @@ var GridStack = class _GridStack {
       }
       if (this._isAutoCellHeight) {
         o.cellHeight = "auto";
+      } else if (this._isFillCellHeight) {
+        o.cellHeight = "fill";
       }
       if (this._autoColumn) {
         o.column = "auto";
@@ -4120,23 +4381,7 @@ var GridStack = class _GridStack {
     });
     items = Utils.sort(items);
     this.engine.skipCacheUpdate = this._ignoreLayoutsNodeChange = true;
-    let maxColumn = 0;
-    items.forEach((n) => {
-      maxColumn = Math.max(maxColumn, (n.x || 0) + n.w);
-    });
-    if (maxColumn > this.engine.defaultColumn)
-      this.engine.defaultColumn = maxColumn;
-    const column = this.getColumn();
-    if (maxColumn > column) {
-      if (this.engine.nodes.length === 0 && this.responseLayout) {
-        this.engine.nodes = items;
-        this.engine.columnChanged(maxColumn, column, this.responseLayout);
-        items = this.engine.nodes;
-        this.engine.nodes = [];
-        delete this.responseLayout;
-      } else
-        this.engine.cacheLayout(items, maxColumn, true);
-    }
+    items = this._fitColumn(items) || items;
     const prevCB = _GridStack.addRemoveCB;
     if (typeof addRemove === "function")
       _GridStack.addRemoveCB = addRemove;
@@ -4190,6 +4435,8 @@ var GridStack = class _GridStack {
           const sub = item.el.querySelector(".grid-stack");
           if (sub && sub.gridstack) {
             sub.gridstack.load(w.subGridOpts.children);
+          } else {
+            this.makeSubGrid(item.el, void 0, void 0, false);
           }
         }
       } else if (addRemove) {
@@ -4205,6 +4452,39 @@ var GridStack = class _GridStack {
     if (noAnim)
       this.setAnimation(true, true);
     return this;
+  }
+  /**
+   * @internal items laid out for more columns than we have (ex: loading at a breakpoint): remember that wider layout so we can
+   * scale back up to it #1471, and lay them out the way going down to our column count would, rather than clamping each one
+   * to fit #2718 #3192. Scales from the column count save() hands back (our largest layout) not from how far the items happen
+   * to reach, so loading and re-loading agree. Done on a scratch engine with copies, to leave ours and the caller's items alone.
+   * @returns the items to use instead, or undefined if they fit as is (no layout cached)
+   */
+  _fitColumn(items) {
+    let maxColumn = 0;
+    items.forEach((n) => {
+      maxColumn = Math.max(maxColumn, (n.x || 0) + (n.w || 1));
+    });
+    if (maxColumn > this.engine.defaultColumn)
+      this.engine.defaultColumn = maxColumn;
+    const column = this.getColumn();
+    if (maxColumn <= column)
+      return;
+    const resp = this.opts.columnOpts;
+    const fullColumn = Math.max(this.engine._maxCachedColumn, resp?.columnMax || 0);
+    if (fullColumn > column || this.engine.nodes.length === 0 && this.responseLayout) {
+      const fromColumn = Math.max(maxColumn, fullColumn);
+      const layout = this.responseLayout || resp?.breakpoints?.find((b) => b.c === column)?.layout || resp?.layout;
+      delete this.responseLayout;
+      this.engine.cacheLayout(items, fromColumn, true);
+      const Engine = this.engine.constructor;
+      const scratch = new Engine({ column: fromColumn, mode: this.engine.mode, nodes: items.map((w) => ({ ...w })) });
+      scratch.column = column;
+      scratch.columnChanged(fromColumn, column, layout);
+      return Utils.sort(scratch.nodes);
+    }
+    this.engine.cacheLayout(items, maxColumn, true);
+    return items;
   }
   /**
    * use before calling a bunch of `addWidget()` to prevent un-necessary relayouts in between (more efficient)
@@ -4297,8 +4577,24 @@ var GridStack = class _GridStack {
       }
     }
     if (val === void 0) {
+      const raw = this.cellWidth();
+      let w = raw;
+      const lock = this._autoCellLock;
+      if (lock && (raw === lock[0] || raw === lock[1])) {
+        w = Math.min(lock[0], lock[1]);
+      } else {
+        delete this._autoCellLock;
+        const [last, prev] = this._autoCellW || [];
+        if (raw !== last) {
+          if (raw === prev && Math.abs(raw - last) * this.getColumn() <= Utils.scrollbarWidth() + 1) {
+            this._autoCellLock = [last, raw];
+            w = Math.min(last, raw);
+          }
+          this._autoCellW = [raw, last];
+        }
+      }
       const marginDiff = -this.opts.marginRight - this.opts.marginLeft + this.opts.marginTop + this.opts.marginBottom;
-      val = this.cellWidth() + marginDiff;
+      val = w + marginDiff;
     }
     const data = Utils.parseHeight(val);
     if (this.opts.cellHeightUnit === data.unit && this.opts.cellHeight === data.h) {
@@ -4425,6 +4721,12 @@ var GridStack = class _GridStack {
     this.engine.columnChanged(oldColumn, column, layout);
     if (this._isAutoCellHeight || this._isFillCellHeight)
       this.cellHeight();
+    this.engine.nodes.forEach((n) => {
+      const sub = n.subGrid;
+      if (sub?._autoColumn && n.w && sub.getColumn() !== n.w) {
+        sub.column(n.w, sub.opts.layout || "list");
+      }
+    });
     this.resizeToContentCheck(true);
     this._ignoreLayoutsNodeChange = true;
     this._triggerChangeEvent();
@@ -4529,7 +4831,7 @@ var GridStack = class _GridStack {
    * console.log('Current mode:', mode);
    */
   getMode() {
-    return this.engine.mode;
+    return this.engine._realMode;
   }
   /**
    * Get the position of the cell under a pixel on screen.
@@ -4552,7 +4854,10 @@ var GridStack = class _GridStack {
     const relativeTop = position.top - containerPos.top;
     const columnWidth = box.width / this.getColumn();
     const rowHeight = box.height / parseInt(this.el.getAttribute("gs-current-row") || "0");
-    return { x: Math.floor(relativeLeft / columnWidth), y: Math.floor(relativeTop / rowHeight) };
+    let x = Math.floor(relativeLeft / columnWidth);
+    if (this.opts.rtl)
+      x = this.getColumn() - 1 - x;
+    return { x, y: Math.floor(relativeTop / rowHeight) };
   }
   /**
    * Returns the current number of rows, which will be at least `minRow` if set.
@@ -4642,10 +4947,10 @@ var GridStack = class _GridStack {
       if (noData) {
         this._gsEventHandler[name] = (event) => callback(event);
       } else {
-        this._gsEventHandler[name] = (event) => {
+        this._gsEventHandler[name] = ((event) => {
           if (event.detail)
             callback(event, event.detail);
-        };
+        });
       }
       this.el.addEventListener(name, this._gsEventHandler[name]);
     } else if (name === "drag" || name === "dragstart" || name === "dragstop" || name === "resizestart" || name === "resize" || name === "resizestop" || name === "dropped" || name === "resizecontent") {
@@ -4715,6 +5020,7 @@ var GridStack = class _GridStack {
         el.remove();
       }
     });
+    this._updateResizeEvent();
     if (triggerEvent) {
       this._triggerRemoveEvent();
       this._triggerChangeEvent();
@@ -4734,8 +5040,11 @@ var GridStack = class _GridStack {
       delete n.el.gridstackNode;
       if (!this.opts.staticGrid)
         this._removeDD(n.el);
+      if (removeDOM)
+        n.el.remove();
     });
     this.engine.removeAll(removeDOM, triggerEvent);
+    this._updateResizeEvent();
     if (triggerEvent)
       this._triggerRemoveEvent();
     return this;
@@ -4812,7 +5121,8 @@ var GridStack = class _GridStack {
     }
     if (o.columnOpts) {
       const hadColumnOpts = !!this.opts.columnOpts;
-      this.opts.columnOpts = o.columnOpts;
+      this.opts.columnOpts = Utils.cloneDeep(o.columnOpts);
+      this._initColumnOpts();
       if (hadColumnOpts !== !!this.opts.columnOpts)
         this._updateResizeEvent();
       this.checkDynamicColumn();
@@ -4834,7 +5144,7 @@ var GridStack = class _GridStack {
     if (o.row !== void 0) {
       opts.minRow = opts.maxRow = this.engine.maxRow = opts.row = o.row;
       this._updateContainerHeight();
-      if (this.engine.getRow() > o.row)
+      if (o.row && this.engine.getRow() > o.row)
         this.compact();
     } else {
       if (o.minRow !== void 0) {
@@ -4843,7 +5153,7 @@ var GridStack = class _GridStack {
       }
       if (o.maxRow !== void 0) {
         opts.maxRow = this.engine.maxRow = o.maxRow;
-        if (this.engine.getRow() > o.maxRow)
+        if (o.maxRow && this.engine.getRow() > o.maxRow)
           this.compact();
       }
     }
@@ -4884,11 +5194,17 @@ var GridStack = class _GridStack {
       const n = el?.gridstackNode;
       if (!n)
         return;
+      if (n.grid && n.grid !== this) {
+        n.grid.update(el, opt);
+        return;
+      }
       const w = { ...Utils.copyPos({}, n), ...Utils.cloneDeep(opt) };
       this.engine.nodeBoundFix(w);
       delete w.autoPosition;
       const keys = ["x", "y", "w", "h"];
       let m;
+      const wasSizeToContent = Utils.shouldSizeToContent(n);
+      let checkSizeToContent = "sizeToContent" in w && w.sizeToContent !== n.sizeToContent;
       const wRec = w;
       const nRec = n;
       if (keys.some((k) => wRec[k] !== void 0 && wRec[k] !== nRec[k])) {
@@ -4907,6 +5223,7 @@ var GridStack = class _GridStack {
         if (itemContent && itemContent.textContent !== w.content) {
           n.content = w.content;
           _GridStack.renderCB(itemContent, w);
+          checkSizeToContent = true;
           if (n.subGrid?.el) {
             itemContent.appendChild(n.subGrid.el);
             n.subGrid._updateContainerHeight();
@@ -4924,19 +5241,23 @@ var GridStack = class _GridStack {
         }
       }
       Utils.sanitizeMinMax(n);
+      checkSizeToContent && (checkSizeToContent = wasSizeToContent || Utils.shouldSizeToContent(n));
+      const widthChanged = m?.w !== void 0 && m.w !== n.w;
       if (m) {
-        const widthChanged = m.w !== void 0 && m.w !== n.w;
         this.moveNode(n, m);
         if (widthChanged && n.subGrid) {
           n.subGrid.onResize(this.hasAnimationCSS() ? n.w : void 0);
-        } else {
-          this.resizeToContentCheck(widthChanged, n);
         }
         if (!n._updating)
           delete n._orig;
       }
       if (m || changed) {
         this._writeAttr(el, n);
+      }
+      if (checkSizeToContent)
+        this._initSizeToContent(n, wasSizeToContent);
+      if (checkSizeToContent || m && !(widthChanged && n.subGrid)) {
+        this.resizeToContentCheck(widthChanged, n);
       }
       if (ddChanged) {
         this.prepareDragDrop(n.el);
@@ -5069,11 +5390,6 @@ var GridStack = class _GridStack {
         rot.x = n.x + pivotX - (n.h - (pivotY + 1));
         rot.y = n.y + pivotY - pivotX;
       }
-      const rotRec = rot;
-      Object.keys(rotRec).forEach((k) => {
-        if (rotRec[k] === void 0)
-          delete rotRec[k];
-      });
       const _orig = n._orig;
       this.update(el, rot);
       n._orig = _orig;
@@ -5225,6 +5541,8 @@ var GridStack = class _GridStack {
       return this;
     const parent = this.parentGridNode;
     let row = this.getRow() + this._extraDragRow;
+    if (this._resizeRow !== void 0)
+      row = this._resizeRow = Math.max(row, this._resizeRow);
     const cellHeight = this.opts.cellHeight;
     const unit = this.opts.cellHeightUnit;
     if (!cellHeight)
@@ -5258,9 +5576,7 @@ var GridStack = class _GridStack {
     node = this.engine.addNode(node, triggerAddEvent);
     this._writeAttr(el, node);
     el.classList.add(gridDefaults.itemClass, this.opts.itemClass);
-    const sizeToContent = Utils.shouldSizeToContent(node);
-    sizeToContent ? el.classList.add("size-to-content") : el.classList.remove("size-to-content");
-    if (sizeToContent)
+    if (this._initSizeToContent(node))
       this.resizeToContentCheck(false, node);
     if (!Utils.lazyLoad(node) || !node.visibleObservable) {
       this.prepareDragDrop(node.el);
@@ -5417,6 +5733,8 @@ var GridStack = class _GridStack {
   onResize(clientWidth = this.el?.clientWidth, clientHeight = this.el?.clientHeight) {
     if (!clientWidth)
       return this;
+    const skipResizeToContent = this._skipInitialResize;
+    delete this._skipInitialResize;
     if (clientWidth === this.prevWidth && clientHeight === this.prevHeight)
       return this;
     if (clientWidth === this.prevWidth && !this._isFillCellHeight)
@@ -5439,11 +5757,18 @@ var GridStack = class _GridStack {
       if (n.subGrid)
         n.subGrid.onResize();
     });
-    if (!this._skipInitialResize)
+    if (!skipResizeToContent)
       this.resizeToContentCheck(columnChanged);
-    delete this._skipInitialResize;
     this.batchUpdate(false);
     return this;
+  }
+  /** set the CSS class, and track the grid width if we size to content (which is returned), or stop if the last one turned it off */
+  _initSizeToContent(n, wasSizeToContent = false) {
+    const sizeToContent = Utils.shouldSizeToContent(n);
+    n.el.classList.toggle("size-to-content", sizeToContent);
+    if (sizeToContent || wasSizeToContent)
+      this._updateResizeEvent();
+    return sizeToContent;
   }
   /** resizes content for given node (or all) if shouldSizeToContent() is true */
   resizeToContentCheck(delay = false, n) {
@@ -5525,25 +5850,33 @@ var GridStack = class _GridStack {
     }
     const keys = ["marginTop", "marginRight", "marginBottom", "marginLeft"];
     const optsRec = this.opts;
+    const units = this._marginUnits = {};
     keys.forEach((k) => {
       if (optsRec[k] === void 0) {
         optsRec[k] = margin;
+        units[k] = data.unit;
       } else {
-        data = Utils.parseHeight(optsRec[k]);
-        optsRec[k] = data.h;
+        const side = Utils.parseHeight(optsRec[k]);
+        optsRec[k] = side.h;
+        units[k] = side.unit;
         delete this.opts.margin;
       }
     });
-    this.opts.marginUnit = data.unit;
-    if (this.opts.marginTop === this.opts.marginBottom && this.opts.marginLeft === this.opts.marginRight && this.opts.marginTop === this.opts.marginRight) {
+    this.opts.marginUnit = units.marginTop;
+    if (keys.every((k) => optsRec[k] === optsRec.marginTop && units[k] === units.marginTop)) {
       this.opts.margin = this.opts.marginTop;
     }
     const style = this.el.style;
-    style.setProperty("--gs-item-margin-top", `${this.opts.marginTop}${this.opts.marginUnit}`);
-    style.setProperty("--gs-item-margin-bottom", `${this.opts.marginBottom}${this.opts.marginUnit}`);
-    style.setProperty("--gs-item-margin-right", `${this.opts.marginRight}${this.opts.marginUnit}`);
-    style.setProperty("--gs-item-margin-left", `${this.opts.marginLeft}${this.opts.marginUnit}`);
+    style.setProperty("--gs-item-margin-top", `${this.opts.marginTop}${units.marginTop}`);
+    style.setProperty("--gs-item-margin-bottom", `${this.opts.marginBottom}${units.marginBottom}`);
+    style.setProperty("--gs-item-margin-right", `${this.opts.marginRight}${units.marginRight}`);
+    style.setProperty("--gs-item-margin-left", `${this.opts.marginLeft}${units.marginLeft}`);
     return this;
+  }
+  /** @internal the 4 margin sides as options for another grid: plain number for px, else string with the unit (ex: '1rem') */
+  _getMargins() {
+    const side = (k) => this._marginUnits[k] === "px" ? this.opts[k] : `${this.opts[k]}${this._marginUnits[k]}`;
+    return { marginTop: side("marginTop"), marginRight: side("marginRight"), marginBottom: side("marginBottom"), marginLeft: side("marginLeft") };
   }
   /* ===========================================================================================
    * drag&drop methods that used to be stubbed out and implemented in dd-gridstack.ts
@@ -5833,30 +6166,42 @@ var GridStack = class _GridStack {
         return;
       if (!node.grid?.el) {
         helper.style.transform = `scale(${1 / this.dragTransform.xScale},${1 / this.dragTransform.yScale})`;
-        const helperRect = helper.getBoundingClientRect();
-        helper.style.left = helperRect.x + (this.dragTransform.xScale - 1) * (event.clientX - helperRect.x) / this.dragTransform.xScale + "px";
-        helper.style.top = helperRect.y + (this.dragTransform.yScale - 1) * (event.clientY - helperRect.y) / this.dragTransform.yScale + "px";
+        const helperRect2 = helper.getBoundingClientRect();
+        helper.style.left = helperRect2.x + (this.dragTransform.xScale - 1) * (event.clientX - helperRect2.x) / this.dragTransform.xScale + "px";
+        helper.style.top = helperRect2.y + (this.dragTransform.yScale - 1) * (event.clientY - helperRect2.y) / this.dragTransform.yScale + "px";
         helper.style.transformOrigin = `0px 0px`;
       }
-      let { top, left } = helper.getBoundingClientRect();
+      const helperRect = helper.getBoundingClientRect();
       const rect = this.el.getBoundingClientRect();
-      left -= rect.left;
-      top -= rect.top;
+      const left = this.opts.rtl ? rect.right - helperRect.right : helperRect.left - rect.left;
+      const top = helperRect.top - rect.top;
       const ui = {
         position: {
-          top: top * this.dragTransform.xScale,
-          left: left * this.dragTransform.yScale
+          top: top * this.dragTransform.yScale,
+          left: left * this.dragTransform.xScale
         }
       };
+      if (this.el.checkVisibility?.() === false) {
+        if (!node._temporaryRemoved)
+          return;
+        node.x = node.y = 0;
+        delete node.autoPosition;
+        this.engine.nodeBoundFix(node);
+        this._onStartMoving(helper, event, ui, node, cellWidth, cellHeight);
+        return;
+      }
       if (node._temporaryRemoved) {
-        node.x = Math.max(0, Math.min(this.getColumn() - node.w, Math.round(left / cellWidth)));
-        node.y = Math.max(0, Math.round(top / cellHeight));
+        node.x = Math.max(0, Math.min(this.getColumn() - node.w, Math.round(ui.position.left / cellWidth)));
+        node.y = Math.max(0, Math.round(ui.position.top / cellHeight));
         delete node.autoPosition;
         this.engine.nodeBoundFix(node);
         const sub = this._acceptingSubGrid(node);
         if (sub) {
-          const dx = (left / cellWidth + node.w / 2 - (sub.x + sub.w / 2)) / sub.w;
-          const dy = (top / cellHeight + node.h / 2 - (sub.y + sub.h / 2)) / sub.h;
+          const drag = DDManager.dragElement, s = drag?._handleBox ? drag._dropShape(event) : void 0;
+          const cx = s ? (s.left + s.width / 2 - rect.left) * this.dragTransform.xScale / cellWidth : ui.position.left / cellWidth + node.w / 2;
+          const cy = s ? (s.top + s.height / 2 - rect.top) * this.dragTransform.yScale / cellHeight : ui.position.top / cellHeight + node.h / 2;
+          const dx = (cx - (sub.x + sub.w / 2)) / sub.w;
+          const dy = (cy - (sub.y + sub.h / 2)) / sub.h;
           if (Math.abs(dy) >= Math.abs(dx)) {
             if (dy > 0)
               node.y = sub.y + sub.h;
@@ -5899,6 +6244,9 @@ var GridStack = class _GridStack {
         }
         if (canAccept && node && this.opts.maxRow) {
           const n = { w: node.w, h: node.h, minW: node.minW, minH: node.minH };
+          const maxRow = this.opts.maxRow;
+          if (n.h > maxRow && (!n.minH || n.minH <= maxRow))
+            n.h = maxRow;
           canAccept = this.engine.willItFit(n);
         }
         return canAccept;
@@ -5957,10 +6305,11 @@ var GridStack = class _GridStack {
         node._temporaryRemoved = true;
       }
       _GridStack._itemRemoving(node.el, false);
+      this.dragTransform = Utils.getValuesFromTransformedElement(this.el);
       dd.on(el, "drag", onDrag);
       onDrag(event, el, helper);
       return false;
-    }).on(this.el, "dropout", (event, el, helper) => {
+    }).on(this.el, "dropout", (_event, el, helper) => {
       const node = helper?.gridstackNode || el.gridstackNode;
       if (!node)
         return false;
@@ -6055,7 +6404,7 @@ var GridStack = class _GridStack {
     if (!trashEl)
       return this;
     if (!this.opts.staticGrid && !dd.isDroppable(trashEl)) {
-      dd.droppable(trashEl, this.opts.removableOptions).on(trashEl, "dropover", (event, el) => _GridStack._itemRemoving(el, true)).on(trashEl, "dropout", (event, el) => _GridStack._itemRemoving(el, false));
+      dd.droppable(trashEl, this.opts.removableOptions).on(trashEl, "dropover", (_event, el) => _GridStack._itemRemoving(el, true)).on(trashEl, "dropout", (_event, el) => _GridStack._itemRemoving(el, false));
     }
     return this;
   }
@@ -6120,6 +6469,7 @@ var GridStack = class _GridStack {
         delete node._resizing;
         delete node._event;
         delete node._lastTried;
+        delete this._resizeRow;
         const widthChanged = !!node._orig && node.w !== node._orig.w;
         const target = event.target;
         if (!target.gridstackNode || target.gridstackNode.grid !== this)
@@ -6174,19 +6524,7 @@ var GridStack = class _GridStack {
     this._writePosAttr(this.placeholder, node);
     this.el.appendChild(this.placeholder);
     this.placeholder.gridstackNode = node;
-    if (node.grid?.el) {
-      this.dragTransform = Utils.getValuesFromTransformedElement(el);
-    } else if (this.placeholder && this.placeholder.closest(".grid-stack")) {
-      const gridEl = this.placeholder.closest(".grid-stack");
-      this.dragTransform = Utils.getValuesFromTransformedElement(gridEl);
-    } else {
-      this.dragTransform = {
-        xScale: 1,
-        xOffset: 0,
-        yScale: 1,
-        yOffset: 0
-      };
-    }
+    this.dragTransform = Utils.getValuesFromTransformedElement(this.el);
     node.el = this.placeholder;
     node._lastUiPosition = ui.position;
     node._prevYPix = ui.position.top;
@@ -6199,6 +6537,7 @@ var GridStack = class _GridStack {
     }
     this.engine.cacheRects(cellWidth, cellHeight, this.opts.marginTop, this.opts.marginRight, this.opts.marginBottom, this.opts.marginLeft);
     if (event.type === "resizestart") {
+      this._resizeRow = this.getRow();
       const colLeft = this.getColumn() - node.x;
       const rowLeft = (this.opts.maxRow || Number.MAX_SAFE_INTEGER) - node.y;
       dd.resizable(el, "option", "minWidth", cellWidth * Math.min(node.minW || 1, colLeft)).resizable(el, "option", "minHeight", cellHeight * Math.min(node.minH || 1, rowLeft)).resizable(el, "option", "maxWidth", cellWidth * Math.min(node.maxW || Number.MAX_SAFE_INTEGER, colLeft)).resizable(el, "option", "maxWidthMoveLeft", cellWidth * Math.min(node.maxW || Number.MAX_SAFE_INTEGER, node.x + node.w)).resizable(el, "option", "maxHeight", cellHeight * Math.min(node.maxH || Number.MAX_SAFE_INTEGER, rowLeft)).resizable(el, "option", "maxHeightMoveUp", cellHeight * Math.min(node.maxH || Number.MAX_SAFE_INTEGER, node.y + node.h));
@@ -6239,7 +6578,7 @@ var GridStack = class _GridStack {
         this._updateContainerHeight();
       if (node.x === p.x && node.y === p.y)
         return;
-      if (this._acceptingSubGrid(node, p))
+      if (this._acceptingSubGrid(node, p, (n) => !this._pastCollapsed(n, node, event)))
         return;
     } else if (event.type === "resize") {
       if ((p.x ?? 0) < 0)
@@ -6286,14 +6625,24 @@ var GridStack = class _GridStack {
     }
   }
   /** @internal sub-grid node at the given spot that would take the dragged item in (once mostly over it, see DDDraggable._checkDropTarget) */
-  _acceptingSubGrid(node, p = node) {
+  _acceptingSubGrid(node, p = node, keep) {
     const drag = DDManager.dragElement;
     if (!drag)
       return void 0;
     return this.engine.collideAll(node, { ...node, ...p }).find((n) => {
-      const drop = n.subGrid?.el?.ddElement?.ddDroppable;
-      return drop && !drop.disabled && drop._canDrop(drag.el);
+      const drop = n.el && DDDroppable.byEventEl.get(n.el);
+      return drop && drop.el.gridstack && !drop.disabled && drop._canDrop(drag.el) && (!keep || keep(n));
     });
+  }
+  /** @internal if we move past this collapsed (hidden) sub-grid like any widget: below us, or above us from its top edge */
+  _pastCollapsed(n, node, event) {
+    const drop = DDDroppable.byEventEl.get(n.el), drag = DDManager.dragElement;
+    if (drop.el.checkVisibility?.() !== false)
+      return false;
+    if (n.y >= node.y + node.h)
+      return true;
+    const s = drag._dropShape(event), b = drop.eventEl.getBoundingClientRect();
+    return s.top + s.height / 2 <= b.top + Math.min(b.width, b.height) * DDDroppable.hiddenEdge;
   }
   /** call given event callback on our main top-most grid (if we're nested) */
   triggerEvent(event, target) {
@@ -6342,7 +6691,7 @@ GridStack.renderCB = (el, w) => {
 GridStack.resizeToContentParent = ".grid-stack-item-content";
 GridStack.Utils = Utils;
 GridStack.Engine = GridStackEngine;
-GridStack.GDRev = "14.1.0";
+GridStack.GDRev = "14.2.0";
 
 // src/BlockRegistry.ts
 var BlockRegistryClass = class {
@@ -6424,6 +6773,7 @@ var AutoHeightManager = class {
   constructor(host) {
     this.host = host;
   }
+  host;
   pending = /* @__PURE__ */ new Map();
   /** Clear any queued measurements without scheduling a run. Called from teardown. */
   clearPending() {
@@ -6443,43 +6793,46 @@ var AutoHeightManager = class {
     }
     const batch = Array.from(this.pending.values());
     this.pending.clear();
-    let anyResized = false;
+    const cards = [];
     for (const { gsEl, instance } of batch) {
-      if (this.measureAndResize(gsEl, instance)) anyResized = true;
+      if (!gsEl.isConnected) continue;
+      const wrapper = gsEl.querySelector(".homepage-block-wrapper");
+      if (wrapper?.classList.contains("block-collapsed")) continue;
+      const content = gsEl.querySelector(`[${AUTO_HEIGHT_ATTR}]`);
+      const header = gsEl.querySelector(".block-header-zone");
+      if (!content || !header) continue;
+      const body = gsEl.querySelector(".block-content");
+      cards.push({ gsEl, instance, wrapper, content, header, body });
     }
-    if (anyResized) {
+    if (!cards.length) return;
+    const changes = [];
+    for (const { body } of cards) body?.classList.add("hp-no-transition", "hp-auto-rows");
+    try {
+      for (const { gsEl, instance, wrapper, content, header } of cards) {
+        const contentH = content.offsetHeight;
+        if (contentH <= 0) continue;
+        const rows = this.rowsFor(gridStack, wrapper, contentH, header.offsetHeight);
+        const node = gsEl.gridstackNode;
+        if (rows !== (node?.h ?? instance.h)) changes.push({ gsEl, rows });
+      }
+    } finally {
+      for (const { body } of cards) body?.classList.remove("hp-auto-rows");
+      void gridStack.el.offsetHeight;
+      for (const { body } of cards) body?.classList.remove("hp-no-transition");
+    }
+    if (!changes.length) return;
+    gridStack.batchUpdate();
+    try {
+      for (const { gsEl, rows } of changes) gridStack.update(gsEl, { h: rows });
       this.host.repackGridNodes();
-      this.host.persistLayoutDebounced();
+    } finally {
+      gridStack.batchUpdate(false);
     }
+    this.host.persistLayoutDebounced();
   }
-  /**
-   * Measure a block's natural content height and update its GridStack row count.
-   * Returns true when the height actually changed.
-   */
-  measureAndResize(gsEl, instance) {
-    const { gridStack } = this.host;
-    if (!gridStack || !gsEl.isConnected) return false;
-    const wrapperEl = gsEl.querySelector(".homepage-block-wrapper");
-    if (wrapperEl?.classList.contains("block-collapsed")) return false;
-    const contentEl = gsEl.querySelector(`[${AUTO_HEIGHT_ATTR}]`);
-    const headerZone = gsEl.querySelector(".block-header-zone");
-    if (!contentEl || !headerZone) return false;
-    const blockContent = gsEl.querySelector(".block-content");
-    if (blockContent) {
-      blockContent.addClass("hp-no-transition");
-      blockContent.addClass("hp-auto-rows");
-    }
-    const contentH = contentEl.offsetHeight;
-    const headerH = headerZone.offsetHeight;
-    if (blockContent) {
-      blockContent.removeClass("hp-auto-rows");
-      void blockContent.offsetHeight;
-      blockContent.removeClass("hp-no-transition");
-    }
-    if (contentH <= 0) return false;
-    const wrapper = gsEl.querySelector(".homepage-block-wrapper");
-    const wrapperStyle = wrapper ? window.getComputedStyle(wrapper) : null;
-    const pad = wrapperStyle ? parseFloat(wrapperStyle.paddingTop) + parseFloat(wrapperStyle.paddingBottom) : 24;
+  rowsFor(gridStack, wrapper, contentH, headerH) {
+    const wrapperStyle = wrapper?.win.getComputedStyle(wrapper);
+    const pad = wrapperStyle ? (parseFloat(wrapperStyle.paddingTop) || 0) + (parseFloat(wrapperStyle.paddingBottom) || 0) : 24;
     const gap = wrapperStyle ? parseFloat(wrapperStyle.gap) || 0 : 0;
     const divider = wrapper?.querySelector(".block-header-divider");
     const gapCount = divider ? 2 : 1;
@@ -6487,14 +6840,7 @@ var AutoHeightManager = class {
     const SAFETY_BUFFER = 4;
     const totalH = headerH + pad + contentH + gap * gapCount + margin * 2 + SAFETY_BUFFER;
     const cell = gridStack.getCellHeight();
-    const rows = Math.max(1, Math.ceil(totalH / cell));
-    const node = gsEl.gridstackNode;
-    const currentH = node?.h ?? instance.h;
-    if (rows !== currentH) {
-      gridStack.update(gsEl, { h: rows });
-      return true;
-    }
-    return false;
+    return Math.max(1, Math.ceil(totalH / cell));
   }
 };
 
@@ -6572,12 +6918,14 @@ function attachCollapseToggle(host, gsEl, instance, headerZone) {
       );
     } else {
       const currentBlock = host.plugin.activeBlocks().find((b) => b.id === instance.id);
-      const stored = currentBlock?._expandedH;
-      const origH = typeof stored === "number" && stored >= 1 ? stored : instance.h;
+      if (!currentBlock) return;
+      const stored = currentBlock._expandedH;
+      const origH = typeof stored === "number" && stored >= 1 ? stored : currentBlock.h;
       if (host.gridStack) host.gridStack.update(gsEl, { h: origH });
-      newBlocks = host.plugin.activeBlocks().map(
-        (b) => b.id === instance.id ? { ...b, collapsed: false, h: origH } : b
-      );
+      const auto = host.shouldAutoHeight(currentBlock);
+      const expanded = { ...currentBlock, collapsed: false, h: auto ? currentBlock.h : origH };
+      if (auto) host.requestAutoHeight(gsEl, expanded);
+      newBlocks = host.plugin.activeBlocks().map((b) => b.id === instance.id ? expanded : b);
     }
     void host.plugin.saveLayout(host.buildLayoutUpdate(newBlocks));
   };
@@ -6597,7 +6945,10 @@ function orderChildren(parent, ordered) {
   const keep = longestIncreasing(ordered.map((el) => position.get(el) ?? -1));
   let next2 = null;
   for (let i = ordered.length - 1; i >= 0; i--) {
-    if (!keep.has(i)) parent.insertBefore(ordered[i], next2);
+    if (!keep.has(i)) {
+      if (parent.moveBefore && ordered[i].parentElement === parent) parent.moveBefore(ordered[i], next2);
+      else parent.insertBefore(ordered[i], next2);
+    }
     next2 = ordered[i];
   }
 }
@@ -6641,6 +6992,7 @@ var ResponsiveColumnsManager = class {
   constructor(host) {
     this.host = host;
   }
+  host;
   resizeObserver = null;
   /** Observe `viewEl` and set `canonicalColumns` to the user's saved value. */
   setup(viewEl, userCols) {
@@ -6692,64 +7044,37 @@ var ResponsiveColumnsManager = class {
     try {
       this.host.gridEl.classList.toggle("hp-single-column", next2 === 1);
       gridStack.column(next2, "none");
-      if (next2 === this.host.canonicalColumns) {
-        this.restoreCanonicalLayout(gridStack, next2);
-      } else {
-        this.packForNarrowLayout(gridStack, next2);
-      }
+      this.projectLayout(gridStack, next2);
     } finally {
       void this.host.gridEl.offsetWidth;
       gridStack.setAnimation(animate);
     }
   }
-  /**
-   * Returning to the user's canonical column count: restore saved x/y/w exactly.
-   * The responsive-narrowing transform is lossy (multiple source positions map to the
-   * same packed output), so we read from the persisted layout instead of inverting it.
-   */
-  restoreCanonicalLayout(gridStack, next2) {
-    const saved = this.host.plugin.activeBlocks();
-    const lookup = new Map(saved.map((b) => [b.id, b]));
-    const autoHeightItems = [];
-    gridStack.batchUpdate();
-    for (const gsEl of gridStack.getGridItems()) {
-      const id = gsEl.getAttribute("gs-id");
-      const b = id ? lookup.get(id) : void 0;
-      if (!b) continue;
-      const isAuto = this.host.shouldAutoHeight(b);
-      gridStack.update(gsEl, {
-        x: b.x,
-        y: b.y,
-        w: Math.min(b.w, next2),
-        ...isAuto ? {} : { h: viewModeHeight(b) },
-        maxW: next2
-      });
-      if (isAuto) autoHeightItems.push({ gsEl, b });
-    }
-    gridStack.batchUpdate(false);
-    for (const { gsEl, b } of autoHeightItems) this.host.requestAutoHeight(gsEl, b);
-  }
-  /** Narrowing: clamp widths, greedy-pack into the new column count, reorder DOM for flex mode. */
-  packForNarrowLayout(gridStack, next2) {
+  projectLayout(gridStack, next2) {
+    const elements = new Map(gridStack.getGridItems().map((el) => [el.getAttribute("gs-id"), el]));
     const nodeItems = [];
-    for (const gsEl of gridStack.getGridItems()) {
-      const node = gsEl.gridstackNode;
-      if (!node) continue;
-      const w = Math.min(node.w ?? 1, next2);
-      const x = Math.min(node.x ?? 0, Math.max(0, next2 - w));
-      nodeItems.push({ el: gsEl, x, y: node.y ?? 0, w, h: node.h ?? 1 });
+    for (const block of this.host.plugin.activeBlocks()) {
+      const el = elements.get(block.id);
+      if (!el) continue;
+      const auto = this.host.shouldAutoHeight(block);
+      const h = auto ? el.gridstackNode?.h ?? viewModeHeight(block) : viewModeHeight(block);
+      nodeItems.push({ el, block, auto, x: block.x, y: block.y, w: Math.min(block.w, next2), h });
     }
-    this.host.packRows(nodeItems, next2, this.host.plugin.activeLayoutPriority(), true);
+    const narrow = next2 !== this.host.canonicalColumns;
+    if (narrow || this.host.plugin.layout.compactLayout) {
+      this.host.packRows(nodeItems, next2, this.host.plugin.activeLayoutPriority(), narrow);
+    }
     gridStack.batchUpdate();
-    for (const item of nodeItems) {
-      gridStack.update(item.el, { w: item.w, x: item.x, y: item.y, maxW: next2 });
+    try {
+      for (const { el, x, y, w, h } of nodeItems) {
+        gridStack.update(el, { x, y, w, h, maxW: next2 });
+      }
+    } finally {
+      gridStack.batchUpdate(false);
     }
-    gridStack.batchUpdate(false);
     if (next2 > 1) {
-      const saved = new Map(this.host.plugin.activeBlocks().map((b) => [b.id, b]));
-      for (const item of nodeItems) {
-        const b = saved.get(item.el.getAttribute("gs-id") ?? "");
-        if (b && this.host.shouldAutoHeight(b)) this.host.requestAutoHeight(item.el, b);
+      for (const { el, block, auto } of nodeItems) {
+        if (auto) this.host.requestAutoHeight(el, block);
       }
     }
     if (next2 === 1) {
@@ -6768,13 +7093,21 @@ var LayoutPersister = class {
   constructor(host) {
     this.host = host;
   }
+  host;
   /** Read positions from GridStack, diff against the persisted layout, write if changed. */
   persist() {
-    const { gridStack, phase, plugin, effectiveColumns, canonicalColumns, editMode } = this.host;
-    if (!gridStack || phase !== Phase.Ready) return;
-    const isResponsive = effectiveColumns !== canonicalColumns;
-    if (isResponsive && plugin.activeBlocks().every((b) => this.host.shouldAutoHeight(b))) {
-      return;
+    if (!this.host.gridStack || this.host.phase !== Phase.Ready) return;
+    const blocks = this.host.plugin.activeBlocks();
+    const updated = this.readGridPositions(blocks);
+    if (updated !== blocks) this.host.emitLayout(this.host.buildLayoutUpdate(updated));
+  }
+  /** Return the original array when no stored geometry changes. */
+  readGridPositions(blocks) {
+    const { gridStack, effectiveColumns, editMode } = this.host;
+    if (!gridStack || !blocks.length) return blocks;
+    const isResponsive = this.isResponsive();
+    if (isResponsive && blocks.every((b) => this.host.shouldAutoHeight(b))) {
+      return blocks;
     }
     const nodes = gridStack.getGridItems();
     const posMap = /* @__PURE__ */ new Map();
@@ -6791,7 +7124,7 @@ var LayoutPersister = class {
         });
       }
     }
-    const changed = plugin.activeBlocks().some((b) => {
+    const changed = blocks.some((b) => {
       const pos = posMap.get(b.id);
       if (!pos) return false;
       const keepH = this.host.shouldAutoHeight(b) || !nodeShowsStoredHeight(b, editMode);
@@ -6799,18 +7132,18 @@ var LayoutPersister = class {
       if (keepH) return b.x !== pos.x || b.y !== pos.y || b.w !== pos.w;
       return b.x !== pos.x || b.y !== pos.y || b.w !== pos.w || b.h !== pos.h;
     });
-    if (!changed) return;
-    const newBlocks = plugin.activeBlocks().map((b) => {
+    if (!changed) return blocks;
+    return blocks.map((b) => {
       const pos = posMap.get(b.id);
       if (!pos) return b;
       const keepH = this.host.shouldAutoHeight(b) || !nodeShowsStoredHeight(b, editMode);
       if (isResponsive) {
         return keepH ? b : { ...b, h: pos.h };
       }
-      const update = keepH ? { x: pos.x, y: pos.y, w: pos.w } : pos;
-      return { ...b, ...update };
+      if (keepH) return { ...b, x: pos.x, y: pos.y, w: pos.w };
+      if (b.collapsed && b.h !== pos.h) return { ...b, ...pos, _expandedH: pos.h };
+      return { ...b, ...pos };
     });
-    this.host.emitLayout(this.host.buildLayoutUpdate(newBlocks));
   }
   /**
    * Debounced persist — coalesces rapid auto-height resize saves into one
@@ -6828,8 +7161,7 @@ var LayoutPersister = class {
   }
   /**
    * Repack all GridStack nodes so blocks shift up to fill vertical gaps left
-   * by auto-height shrinks. Called from AutoHeightManager.runBatch after any
-   * measurement changes a row count.
+   * by auto-height shrinks. Runs inside AutoHeightManager's GridStack batch.
    */
   repackGridNodes(packRows2) {
     const { gridStack, plugin, effectiveColumns } = this.host;
@@ -6841,11 +7173,9 @@ var LayoutPersister = class {
       nodeItems.push({ el: gsEl, x: node.x ?? 0, y: node.y ?? 0, w: node.w ?? 1, h: node.h ?? 1 });
     }
     packRows2(nodeItems, effectiveColumns, plugin.activeLayoutPriority());
-    gridStack.batchUpdate();
     for (const item of nodeItems) {
-      gridStack.update(item.el, { y: item.y });
+      if (item.el.gridstackNode?.y !== item.y) gridStack.update(item.el, { y: item.y });
     }
-    gridStack.batchUpdate(false);
   }
 };
 
@@ -7055,6 +7385,7 @@ function migrateBlockInstance(b) {
   if (m.type === "voice-dictation" && cfg) {
     if (typeof cfg.whisperApiKey === "string" && !cfg.apiKey) {
       cfg.apiKey = cfg.whisperApiKey;
+      cfg.apiKeyProvider = "whisper";
     }
     if (typeof cfg.whisperLanguage === "string" && !cfg.language) {
       cfg.language = cfg.whisperLanguage;
@@ -7105,24 +7436,23 @@ function validateBlocks(raw, columns, defaults, onInvalidDropped, onUnknownType)
   const invalidCount = migrated.length - validAll.length;
   const overLimit = Math.max(0, validAll.length - MAX_BLOCKS);
   const valid = validAll.slice(0, MAX_BLOCKS);
-  const knownIds = new Set(valid.map((b) => b.id));
-  const keptIds = /* @__PURE__ */ new Set();
-  const keep = unknown.filter((b) => {
-    const id = b.id;
-    if (knownIds.has(id) || keptIds.has(id)) return false;
-    keptIds.add(id);
+  const seen = /* @__PURE__ */ new Map();
+  let conflicts = 0;
+  const firstCopy = (id, value) => {
+    if (seen.has(id)) {
+      if (JSON.stringify(seen.get(id)) !== JSON.stringify(value)) conflicts++;
+      return false;
+    }
+    seen.set(id, value);
     return true;
-  });
-  const room = Math.max(0, MAX_BLOCKS - knownIds.size);
+  };
+  const dedup = valid.filter((b) => firstCopy(b.id, b));
+  const keep = unknown.filter((b) => firstCopy(b.id, b));
+  const room = Math.max(0, MAX_BLOCKS - dedup.length);
   const unknownOver = Math.max(0, keep.length - room);
   for (const b of keep.slice(0, room)) onUnknownType?.(b);
-  if (invalidCount + overLimit + unknownOver > 0) onInvalidDropped?.(invalidCount + overLimit + unknownOver);
-  const seen = /* @__PURE__ */ new Set();
-  const dedup = valid.filter((b) => {
-    if (seen.has(b.id)) return false;
-    seen.add(b.id);
-    return true;
-  });
+  const dropped = invalidCount + overLimit + unknownOver + conflicts;
+  if (dropped > 0) onInvalidDropped?.(dropped);
   return dedup.map((b) => {
     const w = Math.min(b.w, columns);
     const out = {
@@ -7253,11 +7583,14 @@ var import_obsidian4 = require("obsidian");
 // src/blocks/BaseBlock.ts
 var import_obsidian3 = require("obsidian");
 
-// src/utils/dailySeed.ts
+// src/utils/moment.ts
 var import_obsidian2 = require("obsidian");
+var moment = typeof import_obsidian2.moment === "function" ? import_obsidian2.moment : import_obsidian2.moment.default;
+
+// src/utils/dailySeed.ts
 var MS_PER_DAY = 864e5;
 function dailyEpochDay() {
-  const now = (0, import_obsidian2.moment)();
+  const now = moment();
   return Math.floor(Date.UTC(now.year(), now.month(), now.date()) / MS_PER_DAY);
 }
 function dailyIndex(poolLength) {
@@ -7267,6 +7600,7 @@ function dailyIndex(poolLength) {
 
 // src/blocks/BaseBlock.ts
 var TITLE_SIZE_RE = /^h[1-6]$/;
+var RENDER_CONCURRENCY = 6;
 var BaseBlock = class extends import_obsidian3.Component {
   constructor(app, instance, plugin) {
     super();
@@ -7274,6 +7608,9 @@ var BaseBlock = class extends import_obsidian3.Component {
     this.instance = instance;
     this.plugin = plugin;
   }
+  app;
+  instance;
+  plugin;
   _headerContainer = null;
   _scheduleTimer = null;
   _renderGen = 0;
@@ -7352,6 +7689,17 @@ var BaseBlock = class extends import_obsidian3.Component {
     hint.createDiv({ cls: "block-empty-hint-icon", text: "\u26A0" });
     hint.createDiv({ cls: "block-empty-hint-text", text: message });
   }
+  /** A failed render must not replace a newer render or write into an unloaded block. */
+  async renderWithFallback(el, render, message) {
+    const gen = this._renderGen;
+    try {
+      await render;
+    } catch (e) {
+      if (this.isStale(gen)) return;
+      console.error(`[Homepage Blocks] ${this.constructor.name} failed to render:`, e);
+      this.renderErrorHint(el, message);
+    }
+  }
   /**
    * Make vault links work in Markdown rendered with the static
    * `MarkdownRenderer.render`. That call only builds the DOM: reading view,
@@ -7385,6 +7733,7 @@ var BaseBlock = class extends import_obsidian3.Component {
    * so GridLayout can recalculate the block's row height.
    */
   scheduleRender(delayMs, fn) {
+    if (!this.containerEl) return;
     if (this._scheduleTimer !== null) window.clearTimeout(this._scheduleTimer);
     this._scheduleTimer = window.setTimeout(() => {
       this._scheduleTimer = null;
@@ -7402,7 +7751,12 @@ var BaseBlock = class extends import_obsidian3.Component {
         return;
       }
       if (result instanceof Promise) {
-        result.then(() => this.requestAutoHeight()).catch(fail);
+        const gen = this._renderGen;
+        result.then(() => {
+          if (!this.isStale(gen)) this.requestAutoHeight();
+        }).catch((e) => {
+          if (!this.isStale(gen)) fail(e);
+        });
       } else {
         this.requestAutoHeight();
       }
@@ -7477,11 +7831,27 @@ var BaseBlock = class extends import_obsidian3.Component {
   nextGeneration() {
     return ++this._renderGen;
   }
-  /** Returns true if a newer render was started after the given generation. */
+  /** A newer render or unload invalidates earlier work. */
   isStale(generation) {
     return generation !== this._renderGen;
   }
+  /** Preserve input order and stop taking work as soon as the render becomes stale. */
+  async mapRenderItems(gen, items, load) {
+    const results = [];
+    let next2 = 0;
+    const worker = async () => {
+      while (next2 < items.length && !this.isStale(gen)) {
+        const index = next2++;
+        results[index] = await load(items[index]);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(RENDER_CONCURRENCY, items.length) }, worker));
+    return results;
+  }
   onunload() {
+    this.nextGeneration();
+    this.containerEl = null;
+    this._headerContainer = null;
     if (this._scheduleTimer !== null) {
       window.clearTimeout(this._scheduleTimer);
       this._scheduleTimer = null;
@@ -8166,8 +8536,10 @@ var BlockSettingsModal = class extends import_obsidian4.Modal {
     this.block = block;
     this.onSave = onSave;
   }
+  instance;
+  block;
+  onSave;
   draft = {};
-  accentDirty = false;
   gradDirty = false;
   tabBodyEl = null;
   tabButtons = /* @__PURE__ */ new Map();
@@ -8184,7 +8556,6 @@ var BlockSettingsModal = class extends import_obsidian4.Modal {
     const factory = BlockRegistry.get(this.instance.type);
     this.blockTitle = BlockRegistry.get(this.instance.type) ? blockTitle(this.instance.type) : "";
     this.defaultTitle = this.blockTitle || factory?.displayName || this.instance.type;
-    this.accentDirty = !!(typeof this.draft._accentColor === "string" && this.draft._accentColor);
     const hasStart = typeof this.draft._gradientStart === "string" && HEX_COLOR_RE.test(this.draft._gradientStart);
     const hasEnd = typeof this.draft._gradientEnd === "string" && HEX_COLOR_RE.test(this.draft._gradientEnd);
     this.gradDirty = hasStart && hasEnd;
@@ -8394,7 +8765,6 @@ var BlockSettingsModal = class extends import_obsidian4.Modal {
       cpRef = cp;
       cp.setValue(currentColor || "#888888").onChange((v) => {
         this.draft._accentColor = v;
-        this.accentDirty = true;
         this.refreshPreview();
       });
     });
@@ -8402,7 +8772,6 @@ var BlockSettingsModal = class extends import_obsidian4.Modal {
       (btn) => btn.setIcon("x").setTooltip("Clear accent color").onClick(() => {
         cpRef?.setValue("#888888");
         this.draft._accentColor = "";
-        this.accentDirty = false;
         this.refreshPreview();
       })
     );
@@ -8415,7 +8784,6 @@ var BlockSettingsModal = class extends import_obsidian4.Modal {
       swatch.style.setProperty("--hp-swatch-bg", hex2);
       swatch.addEventListener("click", () => {
         this.draft._accentColor = hex2;
-        this.accentDirty = true;
         cpRef?.setValue(hex2);
         this.refreshPreview();
       });
@@ -8473,13 +8841,7 @@ var BlockSettingsModal = class extends import_obsidian4.Modal {
     }
   }
   commit() {
-    if (!this.accentDirty) this.draft._accentColor = "";
-    if (!this.gradDirty) {
-      this.draft._gradientStart = "";
-      this.draft._gradientEnd = "";
-    }
-    this.onSave(this.draft);
-    this.close();
+    if (this.onSave(this.draft) !== false) this.close();
   }
   onClose() {
     this.contentEl.empty();
@@ -8494,6 +8856,8 @@ var RemoveBlockConfirmModal = class extends import_obsidian5.Modal {
     this.onConfirm = onConfirm;
     this.blockLabel = blockLabel;
   }
+  onConfirm;
+  blockLabel;
   onOpen() {
     const { contentEl } = this;
     contentEl.empty();
@@ -8560,35 +8924,30 @@ function attachEditHandleBar(host, wrapper, instance) {
   settingsBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     const entry = host.blocks.get(instance.id);
-    if (!entry) return;
-    const onSave = (config) => {
-      const newBlocks = host.plugin.activeBlocks().map(
-        (b) => b.id === instance.id ? { ...b, config } : b
-      );
-      host.emitLayout(host.buildLayoutUpdate(newBlocks));
-      host.triggerRerender();
-    };
-    let tempBlock = null;
-    const block = entry.block ?? (() => {
-      const factory = BlockRegistry.get(instance.type);
-      if (!factory) return null;
-      tempBlock = factory.create(host.app, instance, host.plugin);
-      return tempBlock;
-    })();
+    const opened = host.plugin.activeBlocks().find((b) => b.id === instance.id);
+    if (!entry || !opened) return;
+    const block = entry.block ?? BlockRegistry.get(opened.type)?.create(host.app, opened, host.plugin);
     if (!block) return;
-    const teardownTempBlock = () => {
-      if (tempBlock) {
-        tempBlock.unload();
-        tempBlock = null;
+    if (!entry.block) block.load();
+    const modal = new BlockSettingsModal(host.app, opened, block, (draft) => {
+      const blocks = host.plugin.activeBlocks();
+      const current = blocks.find((b) => b.id === opened.id);
+      if (!current || current.type !== opened.type || host.blocks.get(opened.id) !== entry) {
+        new import_obsidian6.Notice("This block is no longer open. Copy your changes before closing settings.");
+        return false;
       }
-    };
-    const modal = new BlockSettingsModal(host.app, instance, block, (config) => {
-      teardownTempBlock();
-      onSave(config);
+      const config = mergeSettings(opened.config, draft, current.config);
+      if (!config) {
+        new import_obsidian6.Notice("These settings changed elsewhere. Copy your changes and reopen the block settings.");
+        return false;
+      }
+      host.emitLayout(host.buildLayoutUpdate(blocks.map((b) => b === current ? { ...b, config } : b)));
+      host.triggerRerender();
+      return true;
     });
     const originalOnClose = modal.onClose.bind(modal);
     modal.onClose = () => {
-      teardownTempBlock();
+      if (!entry.block) block.unload();
       originalOnClose();
     };
     modal.open();
@@ -8604,11 +8963,11 @@ function attachEditHandleBar(host, wrapper, instance) {
     const modal = new RemoveBlockConfirmModal(host.app, () => {
       removeBtn.removeAttribute("data-remove-pending");
       const gsItem = host.gridEl.querySelector(`[gs-id="${CSS.escape(instance.id)}"]`);
-      if (gsItem instanceof HTMLElement && host.gridStack) {
+      if (gsItem && host.gridStack) {
         host.gridStack.batchUpdate();
         try {
           host.gridStack.removeWidget(gsItem);
-          host.gridStack.compact();
+          if (host.plugin.layout.compactLayout) host.gridStack.compact();
         } finally {
           host.gridStack.batchUpdate(false);
         }
@@ -8619,31 +8978,8 @@ function attachEditHandleBar(host, wrapper, instance) {
         host.blocks.delete(instance.id);
       }
       const remaining = host.plugin.activeBlocks().filter((b) => b.id !== instance.id);
-      if (remaining.length === 0) {
-        host.emitLayout(host.buildLayoutUpdate([]));
-        host.triggerRerender();
-        return;
-      }
-      if (!host.gridStack) {
-        host.emitLayout(host.buildLayoutUpdate(remaining));
-        return;
-      }
-      const posMap = /* @__PURE__ */ new Map();
-      for (const el of host.gridStack.getGridItems()) {
-        const node = el.gridstackNode;
-        const id = el.getAttribute("gs-id");
-        if (id && node) {
-          posMap.set(id, { x: node.x ?? 0, y: node.y ?? 0, w: node.w ?? 1, h: node.h ?? 1 });
-        }
-      }
-      const newBlocks = remaining.map((b) => {
-        const pos = posMap.get(b.id);
-        if (!pos) return b;
-        const isAuto = host.shouldAutoHeight(b);
-        const update = isAuto ? { x: pos.x, y: pos.y, w: pos.w } : pos;
-        return { ...b, ...update };
-      });
-      host.emitLayout(host.buildLayoutUpdate(newBlocks));
+      host.emitLayout(host.buildLayoutUpdate(host.readGridPositions(remaining)));
+      if (!remaining.length) host.triggerRerender();
     }, label);
     const originalOnClose = modal.onClose.bind(modal);
     modal.onClose = () => {
@@ -8657,25 +8993,38 @@ function attachEditHandleBar(host, wrapper, instance) {
     wrapper.insertBefore(bar, headerZone);
   }
 }
+function mergeSettings(original, draft, live) {
+  if (original === live) return draft;
+  const same = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+  const keys = /* @__PURE__ */ new Set([...Object.keys(original), ...Object.keys(draft)]);
+  const changed = [...keys].filter((key) => !same(original[key], draft[key]));
+  const credentials = ["provider", "apiKey", "apiKeyProvider"];
+  if (credentials.some((key) => changed.includes(key)) && credentials.some((key) => !same(original[key], live[key]))) return null;
+  if (changed.some((key) => !same(original[key], live[key]) && !same(draft[key], live[key]))) return null;
+  const merged = { ...live, ...Object.fromEntries(changed.map((key) => [key, draft[key]])) };
+  for (const key of changed) if (!Object.hasOwn(draft, key)) delete merged[key];
+  return merged;
+}
 function swapWithNeighbor(host, instance, direction) {
   const blocks = host.plugin.activeBlocks();
-  const current = blocks.find((b) => b.id === instance.id);
-  if (!current) return;
+  const ordered = [...blocks].sort((a, b) => a.y - b.y || a.x - b.x);
+  const index = ordered.findIndex((b) => b.id === instance.id);
+  const first = direction === "up" ? index - 1 : index;
+  const before = ordered[first];
+  const after = ordered[first + 1];
+  if (!before || !after) return;
   const columns = host.plugin.activeColumns();
-  const neighbor = blocks.filter((b) => b.id !== instance.id && (direction === "up" ? b.y < current.y || b.y === current.y && b.x < current.x : b.y > current.y || b.y === current.y && b.x > current.x)).sort(
-    (a, b) => direction === "up" ? b.y - a.y || b.x - a.x : a.y - b.y || a.x - b.x
-  )[0];
-  if (!neighbor) return;
-  const newBlocks = blocks.map((b) => {
-    if (b.id === current.id) {
-      return { ...b, x: Math.min(neighbor.x, Math.max(0, columns - current.w)), y: neighbor.y };
-    }
-    if (b.id === neighbor.id) {
-      return { ...b, x: Math.min(current.x, Math.max(0, columns - neighbor.w)), y: current.y };
-    }
-    return b;
-  });
-  host.emitLayout(host.buildLayoutUpdate(newBlocks));
+  const secondX = before.y === after.y ? after.x + after.w - before.w : after.x;
+  ordered[first] = { ...after, x: Math.max(0, Math.min(before.x, columns - after.w)), y: before.y };
+  ordered[first + 1] = { ...before, x: Math.max(0, Math.min(secondX, columns - before.w)), y: after.y };
+  const bottom = new Array(columns).fill(0);
+  const placed = /* @__PURE__ */ new Map();
+  for (const b of ordered) {
+    const y = Math.max(b.y, ...bottom.slice(b.x, b.x + b.w));
+    bottom.fill(y + b.h, b.x, b.x + b.w);
+    placed.set(b.id, y === b.y ? b : { ...b, y });
+  }
+  host.emitLayout(host.buildLayoutUpdate(blocks.map((b) => placed.get(b.id) ?? b)));
   host.triggerRerender();
 }
 
@@ -8835,6 +9184,9 @@ var GridLayout = class {
     this.responsiveColumns = new ResponsiveColumnsManager(this);
     this.persister = new LayoutPersister(this);
   }
+  app;
+  plugin;
+  onLayoutChange;
   // NOTE: several fields below are intentionally non-private (package-visible). AutoHeightManager
   // and ResponsiveColumnsManager access them through their narrow Host interfaces (declared in
   // grid/AutoHeight.ts and grid/ResponsiveColumns.ts) which this class structurally satisfies.
@@ -8949,7 +9301,7 @@ var GridLayout = class {
     }
     const active = this.gridEl.doc.activeElement;
     let refocus = null;
-    if (active instanceof HTMLElement && active !== this.gridEl && this.gridEl.contains(active) && active.classList.length > 0) {
+    if (active && active !== this.gridEl && this.gridEl.contains(active) && active.classList.length > 0) {
       const id = active.closest("[gs-id]")?.getAttribute("gs-id");
       if (id) refocus = `[gs-id="${CSS.escape(id)}"] .${CSS.escape(active.classList[0])}`;
     }
@@ -8983,7 +9335,7 @@ var GridLayout = class {
     if (flushInFlight && this.editMode && this.gridStack && this.phase === Phase.Ready) {
       this.tryPersist("edit-mode exit");
     }
-    if (!enabled && this.editMode && !skipRepack) {
+    if (!enabled && this.editMode && !skipRepack && this.plugin.layout.compactLayout) {
       const repacked = repackEditLayout(
         this.plugin.activeBlocks(),
         this.canonicalColumns,
@@ -8994,9 +9346,6 @@ var GridLayout = class {
     this.editMode = enabled;
     if (enabled) {
       this.effectiveColumns = this.canonicalColumns;
-    }
-    if (this.gridStack) {
-      this.gridStack.setStatic(!enabled || this.inPopout());
     }
     if (entering && this.inPopout()) {
       new import_obsidian7.Notice("Dragging and resizing blocks don\u2019t work in a pop-out window. Use the arrow buttons on each block to reorder them.");
@@ -9016,8 +9365,7 @@ var GridLayout = class {
       this.wheelHold = null;
     }
     if (!on) return;
-    const view = this.gridEl.closest(".homepage-view");
-    const target = view instanceof HTMLElement ? view : this.gridEl;
+    const target = this.gridEl.closest(".homepage-view") ?? this.gridEl;
     const fn = (e) => {
       e.preventDefault();
     };
@@ -9130,13 +9478,13 @@ var GridLayout = class {
         y: instance.y,
         w: Math.min(instance.w, columns),
         maxW: columns,
-        h: this.editMode && this.shouldAutoHeight(instance) ? COMPACT_EDIT_H : renderH
+        h: this.editMode && this.plugin.layout.compactLayout && this.shouldAutoHeight(instance) ? COMPACT_EDIT_H : renderH
         // Do NOT pass sizeToContent here — GridStack calls resizeToContent() during
         // load() before we've added any DOM content, causing "firstElementChild is null".
         // We call resizeToContent() manually after building each block's DOM below.
       };
     });
-    if (this.editMode || this.plugin.layout.compactLayout) {
+    if (this.plugin.layout.compactLayout) {
       packRows(items, columns, this.plugin.activeLayoutPriority());
     }
     this.effectiveColumns = columns;
@@ -9183,15 +9531,14 @@ var GridLayout = class {
       this.persistLayout();
       this.updateCompactSizeLabels();
     });
-    const viewEl = this.gridEl.closest(".homepage-view");
-    this.responsiveColumns.setup(viewEl instanceof HTMLElement ? viewEl : null, columns);
+    this.responsiveColumns.setup(this.gridEl.closest(".homepage-view"), columns);
     if (this.lastAddedBlockId) {
       const targetId = this.lastAddedBlockId;
       this.lastAddedBlockId = null;
       const el = this.gridEl.querySelector(`[gs-id="${CSS.escape(targetId)}"]`);
-      if (el instanceof HTMLElement) {
+      if (el) {
         const wrapper = el.querySelector(".homepage-block-wrapper");
-        if (wrapper instanceof HTMLElement) {
+        if (wrapper) {
           wrapper.addClass("block-just-added");
           wrapper.addEventListener("animationend", () => wrapper.removeClass("block-just-added"), { once: true });
         }
@@ -9214,7 +9561,7 @@ var GridLayout = class {
    */
   mountBlock(instance, i, isInitial) {
     const gsEl = this.gridEl.querySelector(`[gs-id="${CSS.escape(instance.id)}"]`);
-    if (!(gsEl instanceof HTMLElement)) return;
+    if (!gsEl) return;
     gsEl.setAttribute("role", "listitem");
     if (this.shouldAutoHeight(instance)) {
       gsEl.classList.add("is-auto-height");
@@ -9222,12 +9569,12 @@ var GridLayout = class {
       gsEl.classList.remove("is-auto-height");
     }
     const gsContent = gsEl.querySelector(".grid-stack-item-content");
-    if (!(gsContent instanceof HTMLElement)) return;
+    if (!gsContent) return;
     const animDelayMs = isInitial ? [0, 50, 100, 140, 170, 195, 215, 230][i] ?? 240 : void 0;
     const wrapper = buildBlockWrapper(gsContent, instance, animDelayMs);
     const headerZone = wrapper.querySelector(".block-header-zone");
     const contentEl = wrapper.querySelector(".block-content");
-    if (!(contentEl instanceof HTMLElement) || !(headerZone instanceof HTMLElement)) return;
+    if (!contentEl || !headerZone) return;
     const factory = BlockRegistry.get(instance.type);
     if (!factory) return;
     if (this.editMode) {
@@ -9315,6 +9662,10 @@ var GridLayout = class {
   persistLayout() {
     this.persister.persist();
   }
+  /** Apply the same geometry rules when a removal supplies its own block list. */
+  readGridPositions(blocks) {
+    return this.persister.readGridPositions(blocks);
+  }
   /**
    * Best-effort synchronous persist for the flush sites that must not throw
    * (edit-exit, column change, teardown). A persist failure here would lose the
@@ -9347,6 +9698,7 @@ var GridLayout = class {
   // packRows + repackEditLayout extracted to src/grid/packing.ts (pure, tested).
   /** Repack all GridStack nodes so blocks shift up to fill vertical gaps. */
   repackGridNodes() {
+    if (!this.plugin.layout.compactLayout) return;
     this.persister.repackGridNodes(
       (items, columns, priority) => packRows(items, columns, priority)
     );
@@ -9383,6 +9735,12 @@ var EditToolbar = class {
     this.renderToolbar();
     this.syncVisibility();
   }
+  containerEl;
+  app;
+  plugin;
+  grid;
+  onColumnsChange;
+  session;
   toolbarEl;
   fabEl;
   editMode = false;
@@ -9456,12 +9814,11 @@ var EditToolbar = class {
     this.fabEl.toggleClass("is-hidden", this.editMode);
     this.toolbarEl.toggleClass("is-visible", this.editMode);
     this.toolbarEl.toggleAttribute("inert", !this.editMode);
-    const view = this.toolbarEl.closest(".homepage-view");
-    if (view instanceof HTMLElement) view.toggleClass("hp-toolbar-open", this.editMode);
+    this.toolbarEl.closest(".homepage-view")?.toggleClass("hp-toolbar-open", this.editMode);
   }
   renderToolbar() {
     const active = this.toolbarEl.doc.activeElement;
-    const refocus = active instanceof HTMLElement && this.toolbarEl.contains(active) ? active.classList[0] : void 0;
+    const refocus = active && this.toolbarEl.contains(active) ? active.classList[0] : void 0;
     this.buildToolbar();
     if (refocus) this.toolbarEl.querySelector(`.${CSS.escape(refocus)}`)?.focus({ preventScroll: true });
   }
@@ -9577,6 +9934,7 @@ var AddBlockModal = class extends import_obsidian8.SuggestModal {
     this.setPlaceholder("Search blocks\u2026");
     this.modalEl.addClass("add-block-suggest");
   }
+  onSelect;
   getSuggestions(query) {
     const q = query.trim().toLowerCase();
     const all = BlockRegistry.getAll();
@@ -9608,6 +9966,7 @@ var HomepageView = class _HomepageView extends import_obsidian9.ItemView {
     super(leaf);
     this.plugin = plugin;
   }
+  plugin;
   grid = null;
   toolbar = null;
   /** Set by reload(true): the next grid redraws a layout synced from another device. */
@@ -9742,9 +10101,9 @@ async function backupDataFile(adapter, dataPath, knownText = null, logFailure = 
     const text = knownText ?? await adapter.read(dataPath);
     const base = `${dataPath}.invalid`;
     let target = base;
-    try {
-      if (await adapter.exists(base)) target = `${base}.${Date.now()}`;
-    } catch {
+    if (await adapter.exists(base)) {
+      target = `${base}.${Date.now()}`;
+      if (await adapter.exists(target)) throw new Error("Backup destination already exists");
     }
     await adapter.write(target, text);
     return target;
@@ -9761,6 +10120,9 @@ var DataFileGuard = class {
     this.dataPath = dataPath;
     this.pending = pending;
   }
+  adapter;
+  dataPath;
+  pending;
   /** Whether data.json may be written now; `backupPath` names a copy made by this call. */
   async allowWrite() {
     if (!this.pending) return { allowed: true, backupPath: null };
@@ -9776,7 +10138,7 @@ var DataFileGuard = class {
   }
 };
 function loadProblemMessage(problem, backupPath) {
-  const what = problem.kind === "unreadable" ? "data.json could not be read, so the default layout was loaded." : problem.kind === "unusable" ? "data.json does not hold a usable layout, so the default blocks were loaded." : `${problem.count} block(s) couldn't be loaded (invalid, or past the limit of ${MAX_BLOCKS}) and were removed.`;
+  const what = problem.kind === "unreadable" ? "data.json could not be read, so the default layout was loaded." : problem.kind === "unusable" ? "data.json does not hold a usable layout, so the default blocks were loaded." : `${problem.count} block(s) couldn't be loaded (invalid, conflicting ID, or past the limit of ${MAX_BLOCKS}) and were removed.`;
   const backup = backupPath ? ` The original file was saved as ${fileName(backupPath)}.` : " The original file could not be backed up, so nothing will be saved until it can be; data.json is kept as it is.";
   return `Homepage blocks: ${what}${backup}`;
 }
@@ -9841,6 +10203,9 @@ var ConfirmImportModal = class extends import_obsidian10.Modal {
     this.active = active;
     this.onChoice = onChoice;
   }
+  summary;
+  active;
+  onChoice;
   onOpen() {
     const { contentEl } = this;
     contentEl.empty();
@@ -9884,6 +10249,8 @@ var ConfirmActionModal = class extends import_obsidian11.Modal {
     this.texts = texts;
     this.onConfirm = onConfirm;
   }
+  texts;
+  onConfirm;
   onOpen() {
     const { contentEl } = this;
     contentEl.empty();
@@ -9933,7 +10300,7 @@ function rangedNumber(type, config, key, fallback) {
 
 // src/utils/importSanitizer.ts
 var hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
-var ALWAYS_STRIPPED = /* @__PURE__ */ new Set(["apiKey", "customCss"]);
+var ALWAYS_STRIPPED = /* @__PURE__ */ new Set(["apiKey", "apiKeyProvider", "customCss"]);
 function matchesDeclaredType(value, declared) {
   if (declared === void 0 || declared === null) return typeof value === "string";
   if (Array.isArray(declared)) return Array.isArray(value);
@@ -10088,6 +10455,7 @@ var HomepageSettingTab = class extends import_obsidian12.PluginSettingTab {
     super(app, plugin);
     this.plugin = plugin;
   }
+  plugin;
   display() {
     const { containerEl } = this;
     containerEl.empty();
@@ -10125,6 +10493,17 @@ var HomepageSettingTab = class extends import_obsidian12.PluginSettingTab {
     this.finishEditSessions();
     await this.plugin.saveLayout({ ...this.plugin.layout, ...patch });
     await this.reloadOpenHomepages();
+  }
+  /** A failed replacement must not become the starting point for the next edit. */
+  async replaceLayout(next2) {
+    const previous = this.plugin.layout;
+    const result = await this.plugin.saveLayout(next2);
+    if (result === "failed" || result === "blocked") {
+      if (this.plugin.layout === next2) this.plugin.layout = previous;
+      return false;
+    }
+    await this.reloadOpenHomepages();
+    return true;
   }
   /** Briefly change a button's label, then restore it. Timeout is auto-cleaned on plugin unload. */
   flashButton(btn, label, original, ms = 2e3) {
@@ -10260,10 +10639,13 @@ var HomepageSettingTab = class extends import_obsidian12.PluginSettingTab {
         confirm: "Copy"
       }, async () => {
         this.finishEditSessions();
-        const copied = fitBlocksToColumns(this.plugin.layout.blocks, this.plugin.layout.mobileColumns, newId).map((b) => "apiKey" in b.config ? { ...b, config: { ...b.config, apiKey: "" } } : b);
-        await this.plugin.saveLayout({ ...dropPreserved(this.plugin.layout, "mobileBlocks"), mobileBlocks: copied });
-        await this.reloadOpenHomepages();
-        this.flashButton(btn, "Copied!", "Copy to mobile");
+        const copied = fitBlocksToColumns(this.plugin.layout.blocks, this.plugin.layout.mobileColumns, newId);
+        for (const b of copied) {
+          delete b.config.apiKey;
+          delete b.config.apiKeyProvider;
+        }
+        const ok = await this.replaceLayout({ ...dropPreserved(this.plugin.layout, "mobileBlocks"), mobileBlocks: copied });
+        this.flashButton(btn, ok ? "Copied!" : "Copy failed", "Copy to mobile");
       }).open())
     );
     const mobileBlockCount = this.plugin.layout.mobileBlocks.length;
@@ -10308,8 +10690,7 @@ var HomepageSettingTab = class extends import_obsidian12.PluginSettingTab {
           getDefaultLayout(),
           this.plugin.isMobileActive()
         );
-        await this.plugin.saveLayout(next2);
-        await this.reloadOpenHomepages();
+        await this.replaceLayout(next2);
       }).open())
     );
   }
@@ -10324,12 +10705,9 @@ var HomepageSettingTab = class extends import_obsidian12.PluginSettingTab {
         try {
           const exportLayout = structuredClone(this.plugin.layout);
           delete exportLayout.preserved;
-          for (const block of exportLayout.blocks) {
+          for (const block of [...exportLayout.blocks, ...exportLayout.mobileBlocks]) {
             delete block.config.apiKey;
-            delete block.config.customCss;
-          }
-          for (const block of exportLayout.mobileBlocks) {
-            delete block.config.apiKey;
+            delete block.config.apiKeyProvider;
             delete block.config.customCss;
           }
           const json = JSON.stringify(exportLayout, null, 2);
@@ -10360,23 +10738,24 @@ var HomepageSettingTab = class extends import_obsidian12.PluginSettingTab {
           this.flashButton(btn, "Invalid JSON", "Import from clipboard");
           return;
         }
-        let corrupt = false;
-        const validated = validateLayout(parsed, () => {
-          corrupt = true;
-        });
-        if (corrupt) {
+        if (!parsed || typeof parsed !== "object" || !("blocks" in parsed || "mobileBlocks" in parsed) || "blocks" in parsed && !Array.isArray(parsed.blocks) || "mobileBlocks" in parsed && !Array.isArray(parsed.mobileBlocks)) {
           this.flashButton(btn, "Not a layout", "Import from clipboard");
           return;
         }
+        let skipped = 0;
+        const validated = validateLayout(parsed, void 0, (count) => {
+          skipped += count;
+        });
+        if (validated.preserved) skipped += validated.preserved.blocks.length + validated.preserved.mobileBlocks.length;
         const { layout: safe, strippedCount } = sanitizeImportedLayout(validated);
-        const blockTypes = safe.blocks.map((b) => b.type);
+        const imported = [...safe.blocks, ...safe.mobileBlocks];
+        const blockTypes = [...new Set(imported.map((b) => b.type))];
         const hadKey = [...this.plugin.layout.blocks, ...this.plugin.layout.mobileBlocks].some((b) => typeof b.config.apiKey === "string" && b.config.apiKey.length > 0);
-        const summary = `${safe.blocks.length} block(s): ${[...new Set(blockTypes)].join(", ")}` + (strippedCount > 0 ? ` \xB7 stripped ${strippedCount} unsafe / unknown field(s)` : "") + (hadKey ? " \xB7 your saved API key will be removed" : "");
+        const summary = `${safe.blocks.length} desktop and ${safe.mobileBlocks.length} mobile block(s)` + (blockTypes.length ? ` \xB7 ${blockTypes.join(", ")}` : "") + (skipped > 0 ? ` \xB7 ${skipped} block(s) will be skipped` : "") + (strippedCount > 0 ? ` \xB7 stripped ${strippedCount} unsafe / unknown field(s)` : "") + (hadKey ? " \xB7 your saved API key will be removed" : "");
         new ConfirmImportModal(this.app, summary, findActiveContent(safe), async (choice) => {
           this.finishEditSessions();
-          await this.plugin.saveLayout(choice === "all" ? safe : withoutActiveContent(safe));
-          await this.reloadOpenHomepages();
-          this.flashButton(btn, "Imported!", "Import from clipboard");
+          const ok = await this.replaceLayout(choice === "all" ? safe : withoutActiveContent(safe));
+          this.flashButton(btn, ok ? "Imported!" : "Import failed", "Import from clipboard");
         }).open();
       })());
     });
@@ -10547,19 +10926,14 @@ async function encryptStringEx(plaintext) {
   if (!plaintext) return { ok: true, value: plaintext };
   if (isEncrypted(plaintext)) return { ok: true, value: plaintext };
   const { key, transient } = await loadDeviceKey();
-  if (!key) {
-    if (!transient) {
-      console.warn("[Homepage Blocks] WebCrypto unavailable \u2014 apiKey will be stored in plaintext on disk");
-    }
-    return { ok: false, reason: "fallback-plaintext", value: plaintext, transient };
-  }
+  if (!key) return { ok: false, reason: "no-key", transient };
   try {
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(plaintext));
     return { ok: true, value: `${PREFIX}${toBase64(iv)}:${toBase64(ct)}` };
   } catch (err) {
-    console.error("[Homepage Blocks] API key encryption failed \u2014 key left unencrypted this save, will retry", err instanceof Error ? err.message : "unknown error");
-    return { ok: false, reason: "crypto-error", value: plaintext, transient: true };
+    console.error("[Homepage Blocks] API key encryption failed, will retry", err instanceof Error ? err.name : "unknown error");
+    return { ok: false, reason: "crypto-error", transient: true };
   }
 }
 async function decryptStringEx(value) {
@@ -10599,10 +10973,10 @@ function needsEncryption(layout) {
   );
   return anyIn(layout.blocks) || anyIn(layout.mobileBlocks);
 }
-async function persistableLayout(layout, readPrior) {
+async function persistableLayout(layout, readPrior, onKeyNotSaved) {
   const known = withKnownCiphertext(layout);
   if (!needsEncryption(known)) return known;
-  return encryptApiKeys(known, await readPrior());
+  return encryptApiKeys(known, await readPrior(), onKeyNotSaved);
 }
 function withKnownCiphertext(layout) {
   let changed = false;
@@ -10618,38 +10992,40 @@ function withKnownCiphertext(layout) {
   const mobileBlocks = swap(layout.mobileBlocks);
   return changed ? { ...layout, blocks, mobileBlocks } : layout;
 }
-async function encryptApiKeys(layout, priorOnDisk) {
+async function encryptApiKeys(layout, priorOnDisk, onKeyNotSaved) {
   const buildPriorMap = (blocks2) => {
     const m = /* @__PURE__ */ new Map();
     if (!Array.isArray(blocks2)) return m;
     for (const b of blocks2) {
       const k = b?.config?.apiKey;
-      if (typeof k === "string" && k) m.set(b.id, k);
+      if (typeof k === "string" && isEncrypted(k)) m.set(b.id, b.config);
     }
     return m;
   };
   const priorDesktop = buildPriorMap(priorOnDisk?.blocks);
   const priorMobile = buildPriorMap(priorOnDisk?.mobileBlocks);
+  let keyNotSaved = false;
   const encryptBlocks = async (blocks2, prior) => Promise.all(blocks2.map(async (b) => {
     const key = b.config.apiKey;
     if (typeof key !== "string" || !key || isEncrypted(key)) return b;
     const r = await encryptStringEx(key);
     if (!r.ok) {
+      keyNotSaved = true;
       const previously = prior.get(b.id);
-      if (typeof previously === "string" && isEncrypted(previously)) {
-        return { ...b, config: { ...b.config, apiKey: previously } };
+      const config = { ...b.config, apiKey: previously?.apiKey ?? "" };
+      if (previously && b.type === "voice-dictation") {
+        config.apiKeyProvider = previously.apiKeyProvider ?? previously.provider ?? "whisper";
       }
-      if (r.transient) {
-        return { ...b, config: { ...b.config, apiKey: "" } };
-      }
+      return { ...b, config };
     }
-    if (r.ok) rememberCiphertext(key, r.value);
+    rememberCiphertext(key, r.value);
     return { ...b, config: { ...b.config, apiKey: r.value } };
   }));
   const [blocks, mobileBlocks] = await Promise.all([
     encryptBlocks(layout.blocks, priorDesktop),
     encryptBlocks(layout.mobileBlocks, priorMobile)
   ]);
+  if (keyNotSaved) onKeyNotSaved?.();
   return { ...layout, blocks, mobileBlocks };
 }
 async function decryptApiKeys(layout) {
@@ -10938,7 +11314,7 @@ var GreetingBlock = class extends BaseBlock {
   /** What the last tick drew; a tick that would draw the same is skipped. */
   shown = "";
   tick() {
-    const now = (0, import_obsidian14.moment)();
+    const now = moment();
     const hour = now.hour();
     const cfg = this.instance.config;
     const { name = "", showTime = true, showEmoji = true } = cfg;
@@ -11141,7 +11517,7 @@ var ClockBlock = class extends BaseBlock {
     this.registerInterval(window.setInterval(() => this.tick(), 1e3));
   }
   tick() {
-    const now = (0, import_obsidian15.moment)();
+    const now = moment();
     const { showSeconds = false, showDate = true, format = "" } = this.instance.config;
     if (this.timeEl) setIfChanged(this.timeEl, now.format(format || (showSeconds ? "HH:mm:ss" : "HH:mm")));
     if (this.dateEl && showDate) setIfChanged(this.dateEl, now.format("dddd, D MMMM YYYY"));
@@ -11182,6 +11558,8 @@ var FolderSuggestModal = class extends import_obsidian16.SuggestModal {
     this.opts = opts;
     this.setPlaceholder("Type to search vault folders\u2026");
   }
+  onChoose;
+  opts;
   cachedFolders = null;
   getAllFolders() {
     if (this.cachedFolders) return this.cachedFolders;
@@ -11854,10 +12232,7 @@ var QuotesListBlock = class extends BaseBlock {
       if (cfg.source === "text" || !cfg.tag) return;
       if (file.path.endsWith(".md")) trigger();
     }));
-    return this.loadAndRender(el).catch((e) => {
-      console.error("[Homepage Blocks] QuotesListBlock failed to render:", e);
-      this.renderErrorHint(el, "Couldn\u2019t load quotes \u2014 check the console for details.");
-    });
+    return this.renderWithFallback(el, this.loadAndRender(el), "Couldn\u2019t load quotes \u2014 check the console for details.");
   }
   async loadAndRender(el) {
     const gen = this.nextGeneration();
@@ -11927,6 +12302,7 @@ var QuotesListBlock = class extends BaseBlock {
         const bodyEl = card2.createDiv({ cls: "insight-body" });
         renderFormatted(bodyEl, body);
       } catch (e) {
+        if (this.isStale(gen)) return;
         console.error("[Homepage Blocks] QuotesListBlock single mode failed to read file:", e);
         el.createDiv({ cls: "insight-card" }).setText("Error reading file.");
       }
@@ -11983,24 +12359,22 @@ var QuotesListBlock = class extends BaseBlock {
     }
     const files = effectiveMax > 0 ? allFiles.slice(0, effectiveMax) : allFiles;
     for (const file of files) this.shownPaths.add(file.path);
-    const results = await Promise.allSettled(
-      files.map(async (file) => {
+    const results = await this.mapRenderItems(gen, files, async (file) => {
+      try {
         const content = await this.app.vault.read(file);
+        if (this.isStale(gen)) return;
         const cache = this.app.metadataCache.getFileCache(file);
-        return { file, content, cache };
-      })
-    );
+        return { file, ...noteQuote(content, cache), rawColor: cache?.frontmatter?.color };
+      } catch (e) {
+        if (!this.isStale(gen)) console.error("[Homepage Blocks] QuotesListBlock failed to read file:", e);
+      }
+    });
     if (this.isStale(gen)) return;
     for (const result of results) {
-      if (result.status === "rejected") {
-        console.error("[Homepage Blocks] QuotesListBlock failed to read file:", result.reason);
-        continue;
-      }
-      const { file, content, cache } = result.value;
-      const rawColor = cache?.frontmatter?.color ?? "";
-      const color = typeof rawColor === "string" ? rawColor.slice(0, 64) : "";
-      const { text: body, author } = noteQuote(content, cache);
+      if (!result) continue;
+      const { file, text: body, author, rawColor } = result;
       if (!body) continue;
+      const color = typeof rawColor === "string" ? rawColor.slice(0, 64) : "";
       const item = colsEl.createDiv({ cls: "quote-item" });
       const quote = item.createEl("blockquote", { cls: "quote-content" });
       renderFormatted(quote, body);
@@ -12205,24 +12579,23 @@ var ImageCacheStore = class {
     }
     const inflight = this.pending.get(path);
     if (inflight) return inflight;
-    const work = this.generate(app, file, mtime);
-    this.pending.set(path, work);
-    try {
-      const entry = await work;
+    const work = this.generate(app, file, mtime).then((entry) => {
       if (this.disposed || this.pending.get(path) !== work) {
-        if (entry.isBlob) this.orphans.add(entry.thumbUrl);
-        return entry;
+        this.drop(entry);
+        return { ...entry, thumbUrl: entry.fullUrl, isBlob: false };
       }
       const current = this.entries.get(path);
       if (current) this.drop(current);
       this.entries.set(path, entry);
       this.evict();
       return entry;
-    } finally {
+    }).finally(() => {
       if (this.pending.get(path) === work) {
         this.pending.delete(path);
       }
-    }
+    });
+    this.pending.set(path, work);
+    return work;
   }
   /** Get full-res URL (sync — uses cached value or falls back to the Obsidian API). */
   fullUrl(app, file) {
@@ -12381,10 +12754,9 @@ function abortActiveLightbox() {
   activeLightbox.overlay.remove();
   activeLightbox = null;
 }
-function openMediaLightbox(items, startIndex) {
+function openMediaLightbox(items, startIndex, opener) {
   if (items.length === 0) return null;
-  const doc = activeDocument;
-  const opener = doc.activeElement instanceof HTMLElement ? doc.activeElement : null;
+  const doc = opener.doc;
   abortActiveLightbox();
   const ac = new AbortController();
   const { signal } = ac;
@@ -12443,7 +12815,7 @@ function openMediaLightbox(items, startIndex) {
     overlay.remove();
     ac.abort();
     if (activeLightbox?.ac === ac) activeLightbox = null;
-    if (opener && opener.isConnected) opener.focus();
+    if (opener.isConnected) opener.focus();
   };
   const focusables = () => {
     const video = mediaContainer.querySelector("video");
@@ -12535,18 +12907,6 @@ function waitForImage(img) {
     img.addEventListener("error", done, { once: true });
   });
 }
-async function runWithConcurrency(thunks, limit) {
-  let next2 = 0;
-  const worker = async () => {
-    while (next2 < thunks.length) {
-      const idx = next2++;
-      await thunks[idx]();
-    }
-  };
-  const workers = Math.max(1, Math.min(limit, thunks.length));
-  await Promise.all(Array.from({ length: workers }, () => worker()));
-}
-var THUMB_CONCURRENCY = 6;
 var DEBOUNCE_MS2 = 300;
 var ImageGalleryBlock = class extends BaseBlock {
   /** The AbortController for the lightbox opened by THIS instance (if any). */
@@ -12566,7 +12926,6 @@ var ImageGalleryBlock = class extends BaseBlock {
   }
   onunload() {
     super.onunload();
-    this.nextGeneration();
     this.releaseThumbs();
     if (this.myLightboxAc && activeLightbox?.ac === this.myLightboxAc) {
       abortActiveLightbox();
@@ -12606,10 +12965,7 @@ var ImageGalleryBlock = class extends BaseBlock {
       this.masonryRo?.disconnect();
       this.masonryRo = null;
     });
-    return this.loadAndRender(el).catch((e) => {
-      console.error("[Homepage Blocks] ImageGalleryBlock failed to render:", e);
-      this.renderErrorHint(el, "Couldn\u2019t load this gallery \u2014 check the console for details.");
-    });
+    return this.renderWithFallback(el, this.loadAndRender(el), "Couldn\u2019t load this gallery \u2014 check the console for details.");
   }
   isRelevantMedia(path) {
     const folder = normalizeFolderPath(this.instance.config.folder ?? "");
@@ -12676,7 +13032,7 @@ var ImageGalleryBlock = class extends BaseBlock {
       };
     });
     const loadPromises = [];
-    const genThunks = [];
+    const missing = [];
     const useLazy = heightMode === "fixed";
     const settle = (img) => useLazy ? Promise.resolve() : waitForImage(img);
     for (let i = 0; i < files.length; i++) {
@@ -12688,7 +13044,7 @@ var ImageGalleryBlock = class extends BaseBlock {
       wrapper.setAttribute("aria-label", file.basename);
       const index = i;
       const action = () => {
-        this.myLightboxAc = openMediaLightbox(lightboxItems, index);
+        this.myLightboxAc = openMediaLightbox(lightboxItems, index, wrapper);
       };
       wrapper.addEventListener("click", action);
       wrapper.addEventListener("keydown", (e) => {
@@ -12707,14 +13063,7 @@ var ImageGalleryBlock = class extends BaseBlock {
           loadPromises.push(settle(img));
         } else {
           wrapper.addClass("gallery-item--loading");
-          genThunks.push(
-            () => imageCache.get(this.app, file).then((entry) => {
-              if (this.isStale(gen)) return;
-              this.showThumb(img, entry.thumbUrl);
-              wrapper.removeClass("gallery-item--loading");
-              return settle(img);
-            })
-          );
+          missing.push({ file, img, wrapper });
         }
       } else if (VIDEO_EXTS.has(ext)) {
         wrapper.addClass("gallery-item-video");
@@ -12750,7 +13099,13 @@ var ImageGalleryBlock = class extends BaseBlock {
     }
     await Promise.all([
       Promise.all(loadPromises),
-      runWithConcurrency(genThunks, THUMB_CONCURRENCY)
+      this.mapRenderItems(gen, missing, async ({ file, img, wrapper }) => {
+        const entry = await imageCache.get(this.app, file);
+        if (this.isStale(gen)) return;
+        this.showThumb(img, entry.thumbUrl);
+        wrapper.removeClass("gallery-item--loading");
+        await settle(img);
+      })
     ]);
     if (this.isStale(gen)) return;
     if (heightMode !== "fixed") {
@@ -12843,10 +13198,7 @@ var EmbeddedNoteBlock = class extends BaseBlock {
       }
       if (file.path === filePath) trigger();
     }));
-    return this.renderContent(el).catch((e) => {
-      console.error("[Homepage Blocks] EmbeddedNoteBlock failed to render:", e);
-      this.renderErrorHint(el, "Couldn\u2019t render this note \u2014 check the console for details.");
-    });
+    return this.renderWithFallback(el, this.renderContent(el), "Couldn\u2019t render this note \u2014 check the console for details.");
   }
   async renderContent(el) {
     const gen = this.nextGeneration();
@@ -12884,6 +13236,7 @@ var EmbeddedNoteBlock = class extends BaseBlock {
       this.openLinksOnClick(contentEl, file.path);
       await import_obsidian23.MarkdownRenderer.render(this.app, content, contentEl, file.path, this);
     } catch (e) {
+      if (this.isStale(gen)) return;
       console.error("[Homepage Blocks] EmbeddedNoteBlock MarkdownRenderer failed:", e);
       contentEl.setText("Error rendering file.");
     }
@@ -12912,6 +13265,7 @@ var FileSuggest = class extends import_obsidian23.AbstractInputSuggest {
     super(app, inputEl);
     this.inputEl = inputEl;
   }
+  inputEl;
   getSuggestions(query) {
     const q = query.toLowerCase();
     return this.app.vault.getMarkdownFiles().filter((f) => f.path.toLowerCase().includes(q)).sort((a, b) => a.path.localeCompare(b.path)).slice(0, 30);
@@ -12959,11 +13313,7 @@ var StaticTextBlock = class extends BaseBlock {
   render(el) {
     el.addClass("static-text-block");
     this.containerEl = el;
-    return this.renderContent(el).catch((e) => this.showRenderFailure(el, e));
-  }
-  showRenderFailure(el, e) {
-    console.error("[Homepage Blocks] StaticTextBlock failed to render:", e);
-    this.renderErrorHint(el, "Couldn\u2019t render this content.");
+    return this.renderWithFallback(el, this.renderContent(el), "Couldn\u2019t render this content.");
   }
   async renderContent(el) {
     const gen = this.nextGeneration();
@@ -13026,12 +13376,17 @@ var StaticTextBlock = class extends BaseBlock {
       this.draft = null;
       void this.plugin.updateBlockConfig(this.instance.id, { content: textarea.value }).finally(() => {
         this.inlineEditActive = false;
-      }).then(() => this.renderContent(el)).then(() => this.requestAutoHeight()).catch((e) => this.showRenderFailure(el, e));
+      }).then(() => {
+        if (this.containerEl === el) return this.render(el);
+      }).then(() => this.requestAutoHeight()).catch((e) => {
+        console.error("[Homepage Blocks] StaticTextBlock failed to save:", e);
+        if (this.containerEl === el) this.renderErrorHint(el, "Couldn\u2019t save this content.");
+      });
     };
     const cancel = () => {
       this.inlineEditActive = false;
       this.draft = null;
-      this.renderContent(el).catch((e) => this.showRenderFailure(el, e));
+      void this.render(el);
     };
     saveBtn.addEventListener("click", save);
     cancelBtn.addEventListener("click", cancel);
@@ -13450,11 +13805,18 @@ var RecentFilesBlock = class extends BaseBlock {
       if (!file.path.endsWith(".md")) return;
       const cfg = this.instance.config;
       if (excludedFolders(cfg.excludeFolders).some((folder) => isInFolder(file.path, folder))) return;
-      if (file.path === this.topPath) return;
+      if (file.path === this.topPath && file instanceof import_obsidian28.TFile) {
+        const first = this.timeLabels[0];
+        if (first) {
+          first[1] = file.stat.mtime;
+          first[0].setText(moment(file.stat.mtime).fromNow());
+        }
+        return;
+      }
       trigger();
     }));
     this.registerInterval(window.setInterval(() => {
-      for (const [label, mtime] of this.timeLabels) label.setText((0, import_obsidian28.moment)(mtime).fromNow());
+      for (const [label, mtime] of this.timeLabels) label.setText(moment(mtime).fromNow());
     }, 6e4));
     this.registerEvent(this.app.vault.on("create", () => trigger()));
     this.registerEvent(this.app.vault.on("delete", () => trigger()));
@@ -13484,7 +13846,7 @@ var RecentFilesBlock = class extends BaseBlock {
       const btn = item.createEl("button", { cls: "recent-file-btn" });
       btn.createSpan({ cls: "recent-file-name", text: file.basename });
       if (showTimestamp) {
-        const label = btn.createSpan({ cls: "recent-file-time", text: (0, import_obsidian28.moment)(file.stat.mtime).fromNow() });
+        const label = btn.createSpan({ cls: "recent-file-time", text: moment(file.stat.mtime).fromNow() });
         this.timeLabels.push([label, file.stat.mtime]);
       }
       onOpenClick(btn, (evt) => openFile(this.app, file, evt));
@@ -13768,16 +14130,10 @@ var PomodoroBlock = class _PomodoroBlock extends BaseBlock {
     if (this.startPauseBtn) {
       const label = this.startPauseBtn.querySelector(".pomodoro-btn-label");
       const icon = this.startPauseBtn.querySelector(".pomodoro-btn-icon");
-      if (this.state.phase === "idle") {
-        label?.setText("Start");
-        if (icon instanceof HTMLElement) (0, import_obsidian29.setIcon)(icon, "play");
-      } else if (this.state.running) {
-        label?.setText("Pause");
-        if (icon instanceof HTMLElement) (0, import_obsidian29.setIcon)(icon, "pause");
-      } else {
-        label?.setText("Resume");
-        if (icon instanceof HTMLElement) (0, import_obsidian29.setIcon)(icon, "play");
-      }
+      const idle = this.state.phase === "idle";
+      const running = !idle && this.state.running;
+      label?.setText(idle ? "Start" : running ? "Pause" : "Resume");
+      if (icon) (0, import_obsidian29.setIcon)(icon, running ? "pause" : "play");
     }
   }
   // ── Settings ───────────────────────────────────────────────────────────
@@ -13870,10 +14226,7 @@ var RandomNoteBlock = class extends BaseBlock {
       if (!this.getTag() || !file.path.endsWith(".md")) return;
       slowTrigger();
     }));
-    this.loadAndRender(el).catch((e) => {
-      console.error("[Homepage Blocks] RandomNoteBlock failed to render:", e);
-      this.renderErrorHint(el, "Couldn\u2019t load a random note \u2014 check the console for details.");
-    });
+    return this.renderWithFallback(el, this.loadAndRender(el), "Couldn\u2019t load a random note \u2014 check the console for details.");
   }
   async loadAndRender(el) {
     const gen = this.nextGeneration();
@@ -13917,6 +14270,7 @@ var RandomNoteBlock = class extends BaseBlock {
           if (this.isStale(gen)) return;
           preview = notePreview(content, cache);
         } catch (e) {
+          if (this.isStale(gen)) return;
           console.error("[Homepage Blocks] RandomNoteBlock failed to read file:", e);
         }
       }
@@ -14152,6 +14506,10 @@ function whisperTextFields(cfg) {
   if (cfg.language && LANGUAGE_RE.test(cfg.language)) fields.language = cfg.language;
   return fields;
 }
+function hasProviderKey(cfg) {
+  const provider = cfg.provider ?? "whisper";
+  return (provider === "whisper" || provider === "gemini") && typeof cfg.apiKey === "string" && cfg.apiKey.trim() !== "" && (cfg.apiKeyProvider === void 0 || cfg.apiKeyProvider === provider);
+}
 var NoteSaveError = class extends Error {
 };
 var ModelUnavailableError = class extends Error {
@@ -14159,6 +14517,7 @@ var ModelUnavailableError = class extends Error {
     super(`model ${model} unavailable`);
     this.model = model;
   }
+  model;
 };
 var EmptyTranscriptError = class extends Error {
 };
@@ -14184,9 +14543,7 @@ var VoiceDictationBlock = class extends BaseBlock {
   // Cloud transcription (Whisper / Gemini)
   mediaRecorder = null;
   activeStream = null;
-  // Generation counter: invalidates stale async callbacks (onstop, transcription result) after
-  // a re-render, plugin unload, or a rapid stop→start sequence. Every recording captures the
-  // generation it started with and checks it before touching DOM / calling saveNote.
+  // Unload cancels a pending start or an active recording. After Stop, only UI updates expire.
   recordingGen = 0;
   /** Push-to-talk: the button is pressed now. */
   pushHeld = false;
@@ -14200,10 +14557,6 @@ var VoiceDictationBlock = class extends BaseBlock {
     el.addClass("voice-block");
     this.containerEl = el;
     this.setState(el, "idle");
-    this.register(() => {
-      this.stopActiveStream();
-      if (this.flashTimer !== null) window.clearTimeout(this.flashTimer);
-    });
     this.renderHeader(el, blockTitle("voice-dictation"));
     const body = el.createDiv({ cls: "voice-body" });
     this.statusEl = body.createDiv({
@@ -14222,7 +14575,7 @@ var VoiceDictationBlock = class extends BaseBlock {
     const checkIconEl = flash.createSpan();
     (0, import_obsidian32.setIcon)(checkIconEl, "check");
     flash.createSpan({ cls: "voice-saved-label", text: "Saved" });
-    if (!cfg.apiKey) {
+    if (!hasProviderKey(cfg)) {
       this.statusEl.setText("Add an API key in block settings");
       this.micBtn.disabled = true;
       this.micBtn.addClass("voice-mic--unavailable");
@@ -14292,6 +14645,7 @@ var VoiceDictationBlock = class extends BaseBlock {
         this.mediaRecorder = null;
       }
       this.stopActiveStream();
+      if (this.flashTimer !== null) window.clearTimeout(this.flashTimer);
       if (this.elapsedIntervalRef !== null) window.clearInterval(this.elapsedIntervalRef);
     });
   }
@@ -14351,33 +14705,35 @@ var VoiceDictationBlock = class extends BaseBlock {
   async saveNote(transcript, cfg) {
     if (!transcript.trim()) return { templateIgnored: false };
     const dir = await this.resolveFolder(cfg.folder ?? "");
-    const path = uniqueFilePath(dir, (0, import_obsidian32.moment)().format("YYYY-MM-DD HH-mm-ss"), "md", this.fileExists);
+    const path = uniqueFilePath(dir, moment().format("YYYY-MM-DD HH-mm-ss"), "md", this.fileExists);
     const { content, templateIgnored } = buildNoteContent(cfg.noteTemplate ?? "", transcript);
     await this.app.vault.create(path, content);
     return { templateIgnored };
   }
-  /**
-   * Keep a recording whose transcription failed: the audio as a file and a note
-   * that names the reason and embeds it, in the destination folder, so the user
-   * can listen to it or try again instead of losing it (M19, M63). Returns the
-   * audio file name.
-   */
-  async saveFailedRecording(blob, mimeType, cfg, reason) {
-    const dir = await this.resolveFolder(cfg.folder ?? "").catch((e) => {
-      if (e instanceof NoteSaveError) return "";
-      throw e;
-    });
-    const stamp = (0, import_obsidian32.moment)().format("YYYY-MM-DD HH-mm-ss");
+  /** Preserve whichever of the audio and transcript the vault can still accept. */
+  async saveFailedRecording(blob, mimeType, cfg, reason, transcript) {
+    const dir = transcript ? "" : await this.resolveFolder(cfg.folder ?? "").catch(() => "");
+    const stamp = moment().format("YYYY-MM-DD HH-mm-ss");
     const notePath = uniqueFilePath(dir, stamp, "md", this.fileExists);
     const fileName2 = `${stamp}.${audioExtension(mimeType)}`;
-    const audioPath = this.app.fileManager?.getAvailablePathForAttachment ? await this.app.fileManager.getAvailablePathForAttachment(fileName2, notePath) : uniqueFilePath(dir, stamp, audioExtension(mimeType), this.fileExists);
-    await this.app.vault.createBinary(audioPath, await blob.arrayBuffer());
+    let audioPath;
+    try {
+      audioPath = this.app.fileManager?.getAvailablePathForAttachment ? await this.app.fileManager.getAvailablePathForAttachment(fileName2, notePath) : uniqueFilePath(dir, stamp, audioExtension(mimeType), this.fileExists);
+      await this.app.vault.createBinary(audioPath, await blob.arrayBuffer());
+    } catch (e) {
+      if (!transcript) throw e;
+      await this.app.vault.create(notePath, transcript);
+      return `The transcript was saved as ${notePath}.`;
+    }
     const name = audioPath.slice(audioPath.lastIndexOf("/") + 1);
-    await this.app.vault.create(notePath, `${reason}
-
-![[${name}]]
-`);
-    return name;
+    const content = [reason, transcript, `![[${name}]]
+`].filter(Boolean).join("\n\n");
+    try {
+      await this.app.vault.create(notePath, content);
+    } catch {
+      return `Only the audio was saved as ${audioPath}.`;
+    }
+    return `The recording was saved as ${audioPath}. See ${notePath}.`;
   }
   fileExists = (path) => this.app.vault.getAbstractFileByPath(path) !== null;
   /**
@@ -14416,8 +14772,8 @@ var VoiceDictationBlock = class extends BaseBlock {
   async startRecording() {
     const el = this.containerEl;
     if (!el || this.getState(el) !== "idle") return;
-    const cfg = this.instance.config;
-    if (!cfg.apiKey || isEncrypted(cfg.apiKey)) {
+    const cfg = { ...this.instance.config };
+    if (!hasProviderKey(cfg) || isEncrypted(cfg.apiKey)) {
       new import_obsidian32.Notice("API key required \u2014 configure it in block settings");
       return;
     }
@@ -14486,11 +14842,9 @@ var VoiceDictationBlock = class extends BaseBlock {
       }
     };
     recorder.onstop = () => {
-      if (gen !== this.recordingGen) {
-        stream.getTracks().forEach((t) => t.stop());
-        return;
-      }
-      void this.handleCloudStop(el, gen, chunks, recordedMimeType);
+      if (this.activeStream === stream) this.stopActiveStream();
+      if (this.mediaRecorder === recorder) this.mediaRecorder = null;
+      void this.handleCloudStop(el, gen, chunks, recordedMimeType, cfg);
     };
     try {
       recorder.start(1e3);
@@ -14515,9 +14869,11 @@ var VoiceDictationBlock = class extends BaseBlock {
     this.setState(el, "idle");
   }
   stopRecording(el) {
-    if (this.mediaRecorder && this.mediaRecorder.state !== "inactive") {
+    const recorder = this.mediaRecorder;
+    if (recorder && recorder.state !== "inactive") {
       this.setState(el, "transcribing");
-      this.mediaRecorder.stop();
+      this.mediaRecorder = null;
+      recorder.stop();
     }
   }
   stopActiveStream() {
@@ -14526,12 +14882,11 @@ var VoiceDictationBlock = class extends BaseBlock {
       this.activeStream = null;
     }
   }
-  async handleCloudStop(el, gen, chunks, mimeType) {
-    const cfg = this.instance.config;
+  async handleCloudStop(el, gen, chunks, mimeType, cfg) {
     const blob = new Blob(chunks, { type: mimeType });
-    this.stopActiveStream();
+    const live = () => gen === this.recordingGen && el.isConnected;
     if (blob.size === 0) {
-      if (gen === this.recordingGen && el.isConnected) {
+      if (live()) {
         new import_obsidian32.Notice("No audio captured");
         this.setState(el, "idle");
       }
@@ -14539,38 +14894,24 @@ var VoiceDictationBlock = class extends BaseBlock {
     }
     const provider = cfg.provider ?? "whisper";
     let transcript = "";
+    let templateIgnored;
     try {
       if (blob.size > PROVIDER_MAX_BYTES[provider]) throw new RecordingTooLargeError("recording too large");
       transcript = provider === "gemini" ? await this.transcribeWithGemini(blob, cfg, mimeType) : await this.transcribeWithWhisper(blob, cfg, mimeType);
+      ({ templateIgnored } = await this.saveNote(transcript, cfg));
     } catch (err) {
-      const safe = err instanceof Error ? err.message : "unknown error";
-      console.error("[Homepage Blocks] VoiceDictation transcription failed:", safe);
-      const reason = failureMessage(err);
-      const saved = await this.saveFailedRecording(blob, mimeType, cfg, reason).catch((e) => {
-        console.error("[Homepage Blocks] VoiceDictation could not keep the recording:", e instanceof Error ? e.message : "unknown error");
-        return null;
+      const reason = transcript ? err instanceof NoteSaveError ? err.message : "Failed to save note." : failureMessage(err);
+      console.error("[Homepage Blocks] VoiceDictation failed:", err instanceof Error ? err.name : "unknown error");
+      const result = await this.saveFailedRecording(blob, mimeType, cfg, reason, transcript).catch((e) => {
+        console.error("[Homepage Blocks] VoiceDictation recovery failed:", e instanceof Error ? e.name : "unknown error");
+        return "Could not save the recording.";
       });
-      new import_obsidian32.Notice(saved ? `${reason} The recording was saved as ${saved}.` : reason, 1e4);
-      if (gen === this.recordingGen && el.isConnected) this.setState(el, "idle");
+      new import_obsidian32.Notice(`${reason} ${result}`, 1e4);
+      if (live()) this.setState(el, "idle");
       return;
     }
-    if (gen !== this.recordingGen || !el.isConnected) return;
-    if (!transcript) {
-      this.setState(el, "idle");
-      return;
-    }
-    try {
-      const { templateIgnored } = await this.saveNote(transcript, cfg);
-      if (templateIgnored) new import_obsidian32.Notice("Note template ignored: {{transcript}} sits inside a link or an HTML tag.");
-      if (gen === this.recordingGen && el.isConnected) this.showSavedFlash(el);
-    } catch (e) {
-      const safe = e instanceof Error ? e.message : "unknown error";
-      console.error("[Homepage Blocks] VoiceDictation save failed:", safe);
-      if (gen === this.recordingGen && el.isConnected) {
-        new import_obsidian32.Notice(e instanceof NoteSaveError ? e.message : "Failed to save note");
-        this.setState(el, "idle");
-      }
-    }
+    if (templateIgnored) new import_obsidian32.Notice("Note template ignored: {{transcript}} sits inside a link or an HTML tag.");
+    if (live()) this.showSavedFlash(el);
   }
   // ── Whisper transcription ───────────────────────────────────────────────
   async transcribeWithWhisper(blob, cfg, mimeType) {
@@ -14666,6 +15007,7 @@ Content-Type: ${mimeType}\r
   renderContentSettings(body, draft) {
     const cfg = draft;
     const otherDeviceKey = cfg.apiKey && isEncrypted(cfg.apiKey) ? cfg.apiKey : null;
+    const originalProvider = cfg.apiKeyProvider ?? cfg.provider ?? "whisper";
     const renderSettings = () => {
       body.empty();
       new import_obsidian32.Setting(body).setName("Destination folder").setDesc("Where new voice notes go. Leave blank for vault root.").addText((t) => {
@@ -14686,28 +15028,33 @@ Content-Type: ${mimeType}\r
       });
       new import_obsidian32.Setting(body).setName("Transcription provider").setDesc("Service used for transcription.").addDropdown((d) => {
         d.addOption("whisper", "Whisper").addOption("gemini", "Gemini").setValue(cfg.provider ?? "whisper").onChange((v) => {
+          if (v !== "whisper" && v !== "gemini") return;
+          if (cfg.apiKey) cfg.apiKeyProvider ??= cfg.provider ?? "whisper";
           cfg.provider = v;
           cfg.model = DEFAULT_MODELS[v];
           renderSettings();
         });
       });
-      const provider = cfg.provider ?? "whisper";
+      const provider = cfg.provider === "gemini" ? "gemini" : "whisper";
       if (hasConsent(this.app, provider)) {
         new import_obsidian32.Setting(body).setName("Upload consent").setDesc(`You allowed recordings to be uploaded to ${PROVIDER_NAMES[provider]} on this device.`).addButton((b) => b.setButtonText("Forget").onClick(() => {
           forgetConsent(this.app, provider);
           renderSettings();
         }));
       }
-      const isGemini = (cfg.provider ?? "whisper") === "gemini";
+      const isGemini = provider === "gemini";
       new import_obsidian32.Setting(body).setName("API key").setDesc(`${isGemini ? "Google AI API key for Gemini." : "OpenAI API key for Whisper."} Encrypted at rest with a key that never leaves this device, so other devices cannot read it; entering a key on another device replaces it. Never included in layout exports.`).addText((t) => {
         t.inputEl.type = "password";
-        t.setPlaceholder(otherDeviceKey ? "Stored key unreadable on this device" : isGemini ? "AIza..." : "sk-...").setValue(cfg.apiKey && isEncrypted(cfg.apiKey) ? "" : cfg.apiKey ?? "").onChange((v) => {
-          cfg.apiKey = v.trim() || (otherDeviceKey ?? "");
+        t.setPlaceholder(otherDeviceKey && originalProvider === provider ? "Stored key unreadable on this device" : isGemini ? "AIza..." : "sk-...").setValue(hasProviderKey(cfg) && !isEncrypted(cfg.apiKey) ? cfg.apiKey : "").onChange((v) => {
+          const key = v.trim();
+          cfg.apiKey = key || (otherDeviceKey ?? "");
+          if (key) cfg.apiKeyProvider = provider;
+          else if (otherDeviceKey) cfg.apiKeyProvider = originalProvider;
+          else delete cfg.apiKeyProvider;
         });
       });
-      const modelProvider = cfg.provider ?? "whisper";
-      const models = PROVIDER_MODELS[modelProvider];
-      const current = effectiveModel(modelProvider, cfg.model);
+      const models = PROVIDER_MODELS[provider];
+      const current = effectiveModel(provider, cfg.model);
       const isCustom = !(current in models);
       let customEl = null;
       new import_obsidian32.Setting(body).setName("Model").setDesc("Transcription model.").addDropdown((d) => {
@@ -14720,7 +15067,7 @@ Content-Type: ${mimeType}\r
         });
       });
       const custom = new import_obsidian32.Setting(body).setName("Custom model").setDesc("A model ID the provider offers, for example one released after this plugin version.").addText((t) => {
-        t.setPlaceholder(DEFAULT_MODELS[modelProvider]).setValue(isCustom ? current : "").onChange((v) => {
+        t.setPlaceholder(DEFAULT_MODELS[provider]).setValue(isCustom ? current : "").onChange((v) => {
           const id = v.trim();
           if (id === "" || MODEL_NAME_RE.test(id)) cfg.model = id;
         });
@@ -14748,6 +15095,8 @@ var VoiceConsentModal = class extends import_obsidian32.Modal {
     this.provider = provider;
     this.onResult = onResult;
   }
+  provider;
+  onResult;
   confirmed = false;
   onOpen() {
     const { contentEl } = this;
@@ -14885,9 +15234,13 @@ var VaultSearchBlock = class extends BaseBlock {
       }
     });
     input.addEventListener("focus", () => {
-      if (input.value.trim()) this.showDropdown();
+      if (this.blurTimer !== null) window.clearTimeout(this.blurTimer);
+      this.blurTimer = null;
+      this.search(input.value.trim());
     });
     input.addEventListener("blur", () => {
+      if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
       if (this.blurTimer) window.clearTimeout(this.blurTimer);
       this.blurTimer = window.setTimeout(() => {
         this.blurTimer = null;
@@ -14916,6 +15269,7 @@ var VaultSearchBlock = class extends BaseBlock {
     matches.sort((a, b) => a.score - b.score || a.name.localeCompare(b.name));
     this.results = matches.slice(0, MAX_RESULTS);
     this.selectedIndex = -1;
+    this.inputEl?.removeAttribute("aria-activedescendant");
     this.renderResults();
     this.liveEl?.setText(this.results.length === 1 ? "1 result" : `${this.results.length} results`);
     if (this.results.length > 0) {
@@ -15245,7 +15599,7 @@ var HomepagePlugin = class extends import_obsidian34.Plugin {
     const loaded = await loadLayoutWithRecovery(raw, this.dataFilePath(), this.app.vault.adapter);
     if (loaded.problem) {
       if (loaded.problem.kind === "blocks-dropped") {
-        console.warn(`[Homepage Blocks] ${loaded.problem.count} block(s) were dropped from the layout on load (invalid, or past the block limit)`);
+        console.warn(`[Homepage Blocks] ${loaded.problem.count} block(s) were dropped on load (invalid, conflicting ID, or past the block limit)`);
       }
       new import_obsidian34.Notice(loadProblemMessage(loaded.problem, loaded.backupPath), 12e3);
     }
@@ -15397,37 +15751,42 @@ var HomepagePlugin = class extends import_obsidian34.Plugin {
     return resolveStartup(this.layout, import_obsidian34.Platform.isMobile).pin;
   }
   // ── Persistence ───────────────────────────────────────────────────
-  savePromise = Promise.resolve();
-  /** Counts saveLayout calls, so a synced reload can tell that a local save happened meanwhile. */
-  saveSeq = 0;
+  savePromise = Promise.resolve("saved");
+  /** A newer local save or external notification supersedes pending sync reads. */
+  layoutSeq = 0;
   saveErrorNotified = false;
+  keySaveErrorNotified = false;
   dataGuard = null;
-  async saveLayout(layout) {
-    this.saveSeq++;
+  saveLayout(layout) {
+    this.layoutSeq++;
     this.layout = layout;
     this.savePromise = this.savePromise.then(async () => {
       if (this.dataGuard) {
         const { allowed, backupPath } = await this.dataGuard.allowWrite();
         if (backupPath) new import_obsidian34.Notice(`Homepage blocks: the original data.json was saved as ${fileName(backupPath)}; saving resumes.`, 12e3);
-        if (!allowed) return;
+        if (!allowed) return "blocked";
       }
-      const stored = toStoredLayout(await persistableLayout(layout, () => this.readPriorLayout()));
+      let keyNotSaved = false;
+      const stored = toStoredLayout(await persistableLayout(layout, () => this.readPriorLayout(), () => {
+        keyNotSaved = true;
+      }));
       await this.saveData(stored);
       this.lastWrittenJson = JSON.stringify(stored);
-    }).then(
-      () => {
-        this.saveErrorNotified = false;
-      },
-      (err) => {
-        const safeMsg = err instanceof Error ? err.message : "unknown error";
-        console.error("[Homepage Blocks] Failed to save layout:", safeMsg);
-        if (!this.saveErrorNotified) {
-          this.saveErrorNotified = true;
-          new import_obsidian34.Notice("Homepage blocks: failed to save layout. Check disk space / permissions.", 8e3);
-        }
+      this.saveErrorNotified = false;
+      if (keyNotSaved && !this.keySaveErrorNotified) {
+        new import_obsidian34.Notice("Homepage blocks: the new voice API key is only in memory. Encryption will be retried on the next save.", 1e4);
       }
-    );
-    await this.savePromise;
+      this.keySaveErrorNotified = keyNotSaved;
+      return keyNotSaved ? "key-not-saved" : "saved";
+    }).catch((err) => {
+      console.error("[Homepage Blocks] Failed to save layout:", err instanceof Error ? err.name : "unknown error");
+      if (!this.saveErrorNotified) {
+        this.saveErrorNotified = true;
+        new import_obsidian34.Notice("Homepage blocks: failed to save layout. Check disk space / permissions.", 8e3);
+      }
+      return "failed";
+    });
+    return this.savePromise;
   }
   /**
    * Update every path a block's config names (desktop and mobile) for a renamed
@@ -15466,12 +15825,20 @@ var HomepagePlugin = class extends import_obsidian34.Plugin {
    * holds no usable layout is backed up as at load, and the loaded layout stays.
    */
   async onExternalSettingsChange() {
+    const seq = ++this.layoutSeq;
     await this.savePromise;
-    const seq = this.saveSeq;
-    const raw = await this.loadData();
-    if (raw === null) return;
+    if (seq !== this.layoutSeq) return;
+    let raw;
+    try {
+      raw = await this.loadData();
+    } catch {
+      if (seq === this.layoutSeq) new import_obsidian34.Notice("Homepage blocks: could not read the synced layout. Keeping the current layout.", 1e4);
+      return;
+    }
+    if (seq !== this.layoutSeq || raw === null) return;
     if (raw !== void 0 && this.lastWrittenJson !== null && JSON.stringify(raw) === this.lastWrittenJson) return;
     const loaded = await loadLayoutWithRecovery(raw, this.dataFilePath(), this.app.vault.adapter);
+    if (seq !== this.layoutSeq) return;
     if (loaded.problem) {
       this.dataGuard = loaded.guard;
       console.warn("[Homepage Blocks] data.json changed on disk but holds no usable layout; the loaded layout was kept");
@@ -15479,13 +15846,15 @@ var HomepagePlugin = class extends import_obsidian34.Plugin {
       new import_obsidian34.Notice(`Homepage blocks: data.json changed on disk but could not be used, so the current layout was kept.${backup}`, 12e3);
       return;
     }
+    const { layout, stable, unreadable } = await decryptApiKeys(loaded.layout);
+    if (seq !== this.layoutSeq) return;
     const views = this.homepageViews();
     if (views.some((v) => v.isEditing())) {
       new import_obsidian34.Notice("Homepage blocks: the layout changed on another device. Leaving edit mode keeps the layout shown here.", 1e4);
       return;
     }
-    const { layout, stable, unreadable } = await decryptApiKeys(loaded.layout);
-    if (this.saveSeq !== seq) return;
+    this.lastWrittenJson = null;
+    this.dataGuard = loaded.guard;
     for (const view of views) view.cancelPendingPersist();
     this.layout = layout;
     if (!stable) {
@@ -15494,20 +15863,12 @@ var HomepagePlugin = class extends import_obsidian34.Plugin {
     this.announceUnreadableKeys(unreadable, layout);
     for (const view of views) await view.reload(true);
   }
-  /**
-   * The layout currently on disk, for encryptApiKeys to refuse to overwrite a
-   * stored ciphertext with plaintext when WebCrypto is gated (cross-platform
-   * vault sync: ciphertext on desktop, plaintext on a restricted mobile). A read
-   * failure is benign: without prior context the plaintext fallback proceeds
-   * (encryptStringEx still warns), since refusing the save would be worse.
-   */
+  /** Abort this write if we cannot tell whether there is an older ciphertext to preserve. */
   async readPriorLayout() {
-    try {
-      const prior = await this.loadData();
-      return prior && typeof prior === "object" && !Array.isArray(prior) ? prior : null;
-    } catch {
-      return null;
-    }
+    const prior = await this.loadData();
+    if (prior === null) return null;
+    if (!prior || typeof prior !== "object" || Array.isArray(prior)) throw new Error("Unreadable prior layout");
+    return prior;
   }
   async saveActiveBlocks(blocks) {
     const next2 = this.isMobileActive() ? { ...this.layout, mobileBlocks: blocks } : { ...this.layout, blocks };
@@ -15521,10 +15882,7 @@ var HomepagePlugin = class extends import_obsidian34.Plugin {
    * blocks array itself, from a value read earlier, is what loses a drag.
    */
   async updateBlockConfig(id, patch) {
-    try {
-      await this.savePromise;
-    } catch {
-    }
+    await this.savePromise;
     const live = this.activeBlocks();
     if (!live.some((b) => b.id === id)) {
       console.warn(`[Homepage Blocks] updateBlockConfig: block ${id} no longer exists; config patch dropped`);
@@ -15566,10 +15924,10 @@ var HomepagePlugin = class extends import_obsidian34.Plugin {
 
 gridstack/dist/gridstack.js:
   (*!
-   * GridStack 14.1.0
+   * GridStack 14.2.0
    * https://gridstackjs.com/
    *
-   * Copyright (c) 2021-2025  Alain Dumesny
+   * Copyright (c) 2021-2026 Alain Dumesny
    * see root license https://github.com/gridstack/gridstack.js/tree/master/LICENSE
    *)
 */

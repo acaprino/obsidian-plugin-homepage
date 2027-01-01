@@ -188,7 +188,55 @@ describe('persistableLayout reuses the ciphertext of an unchanged key (M57)', ()
 });
 
 describe('no plaintext key reaches data.json (M14)', () => {
-  afterEach(() => { vi.restoreAllMocks(); });
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+  it('keeps new keys in memory only when the device has no key store and notifies once', async () => {
+    useNewDevice();
+    vi.stubGlobal('indexedDB', undefined);
+    const layout = layoutWithVoiceKey('desktop-secret');
+    layout.mobileBlocks = layoutWithVoiceKey('mobile-secret').blocks;
+    const warn = vi.fn();
+
+    const written = await persistableLayout(layout, async () => null, warn);
+
+    expect(written.blocks[0].config.apiKey).toBe('');
+    expect(written.mobileBlocks[0].config.apiKey).toBe('');
+    expect(JSON.stringify(written)).not.toContain('secret');
+    expect(layout.blocks[0].config.apiKey).toBe('desktop-secret');
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores a prior ciphertext with its original provider when the replacement cannot be encrypted', async () => {
+    useNewDevice();
+    const old = await encryptApiKeys(layoutWithVoiceKey('whisper-key'), null);
+    _resetDeviceKeyCache();
+    vi.stubGlobal('indexedDB', undefined);
+    const next = layoutWithVoiceKey('gemini-key');
+    Object.assign(next.blocks[0].config, { provider: 'gemini', apiKeyProvider: 'gemini' });
+    const warn = vi.fn();
+
+    const written = await persistableLayout(next, async () => old, warn);
+
+    expect(written.blocks[0].config).toMatchObject({
+      provider: 'gemini', apiKey: old.blocks[0].config.apiKey, apiKeyProvider: 'whisper',
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    // A second failed save reads a file where the displayed provider already changed.
+    const retry = await persistableLayout(next, async () => written);
+    expect(retry.blocks[0].config).toEqual(written.blocks[0].config);
+    vi.unstubAllGlobals();
+    const restored = await decryptApiKeys(retry);
+    expect(restored.layout.blocks[0].config).toMatchObject({
+      provider: 'gemini', apiKey: 'whisper-key', apiKeyProvider: 'whisper',
+    });
+
+    const saved = await persistableLayout(next, async () => retry, warn);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(saved)).not.toContain('gemini-key');
+    const restarted = await decryptApiKeys(saved);
+    expect(restarted.layout.blocks[0].config).toEqual(next.blocks[0].config);
+  });
 
   it('keeps the stored ciphertext when encryption fails this save', async () => {
     useNewDevice();

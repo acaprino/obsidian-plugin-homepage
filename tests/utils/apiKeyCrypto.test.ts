@@ -4,9 +4,8 @@ import { decryptString, encryptString, encryptStringEx, isEncrypted, _resetDevic
 
 /**
  * These tests only run in environments where WebCrypto + IndexedDB are available.
- * Happy-dom exposes both. When the crypto helpers can't initialise (missing key
- * generation / IDB support) encryptString falls back to plaintext — the tests
- * marked (crypto) skip themselves in that case so CI on bare-node won't fail.
+ * Happy-dom exposes both. The tests marked (crypto) skip themselves if the
+ * environment lacks key generation or IndexedDB.
  */
 const hasCryptoAndIdb =
   typeof globalThis.crypto?.subtle?.generateKey === 'function' &&
@@ -26,6 +25,18 @@ describe('isEncrypted', () => {
 });
 
 describe('encryptString / decryptString', () => {
+  it('never returns a plaintext fallback without a key store', async () => {
+    vi.stubGlobal('indexedDB', undefined);
+    try {
+      const result = await encryptStringEx('secret-value');
+      expect(result.ok).toBe(false);
+      expect(JSON.stringify(result)).not.toContain('secret-value');
+      await expect(encryptString('secret-value')).rejects.toThrow(/encrypt/i);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.skipIf(!hasCryptoAndIdb)('round-trips any plaintext (crypto)', async () => {
     const plaintexts = ['sk-short', 'sk-live-' + 'x'.repeat(48), 'unicode → 🔐 ∂', '   whitespace   '];
     for (const pt of plaintexts) {
@@ -81,8 +92,7 @@ describe('encryptString / decryptString', () => {
       expect(r.ok).toBe(false);
       if (!r.ok) {
         expect(r.reason).toBe('crypto-error');
-        // The crux of M1: transient=true means encryptApiKeys will preserve prior
-        // ciphertext / drop the key rather than persist `value` (plaintext).
+        // A later save may retry a transient failure.
         expect(r.transient).toBe(true);
       }
     } finally {

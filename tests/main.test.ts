@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { Notice } from 'obsidian';
+import { Modal, Notice } from 'obsidian';
 import type { App, PluginManifest, WorkspaceLeaf } from 'obsidian';
 import { _resetDeviceKeyCache } from '../src/utils/apiKeyCrypto';
 import HomepagePlugin, { commandTarget, homepageCommand, registerBlocks } from '../src/main';
@@ -165,7 +165,7 @@ function pluginWithDisk(initial: unknown, views: HomepageView[] = []) {
       on: () => ({}),
       getAbstractFileByPath: () => null,
       adapter: {
-        exists: async () => true,
+        exists: async (path: string) => path.endsWith('/data.json') ? disk !== null : path in writes,
         read: async () => JSON.stringify(disk),
         write: async (path: string, data: string) => { writes[path] = data; },
       },
@@ -284,6 +284,69 @@ describe('homepage views and a layout synced from another device', () => {
   beforeEach(() => { document.body.empty(); registerBlocks(); });
   afterEach(() => { vi.restoreAllMocks(); });
 
+  function editTextBlock() {
+    const views: HomepageView[] = [];
+    const local = { ...getDefaultLayout(), blocks: [block('s', 'static-text', { config: { content: 'original' } })] };
+    const { plugin, disk } = pluginWithDisk(local, views);
+    plugin.layout = local;
+    const view = openRealView(plugin);
+    views.push(view);
+    view.toggleEditMode();
+    const settings = () => {
+      const open = vi.spyOn(Modal.prototype, 'open').mockImplementation(function (this: Modal) { this.onOpen(); });
+      view.contentEl.querySelector<HTMLButtonElement>('.block-settings-btn')!.click();
+      const root = open.mock.instances[0].contentEl;
+      const save = () => [...root.querySelectorAll('button')].find(b => b.textContent === 'Save')!.click();
+      const content = () => {
+        [...root.querySelectorAll<HTMLElement>('.hp-settings-tab')].find(t => t.textContent === 'Content')!.click();
+        return root.querySelector<HTMLTextAreaElement>('.static-text-settings-textarea')!;
+      };
+      return { root, save, content };
+    };
+    return { plugin, disk, view, settings };
+  }
+
+  it('starts block settings from the latest inline save, even in an older edit view', async () => {
+    const { plugin, disk, view, settings } = editTextBlock();
+    await plugin.updateBlockConfig('s', { content: 'saved elsewhere' });
+    const modal = settings();
+    expect(modal.content().value).toBe('saved elsewhere');
+    modal.save();
+    view.finishEditing();
+    await view.onClose();
+    expect(plugin.activeBlocks()[0].config.content).toBe('saved elsewhere');
+    expect(disk().blocks[0].config.content).toBe('saved elsewhere');
+  });
+
+  it('merges a title change with a concurrent text save while the modal is open', async () => {
+    const { plugin, view, settings } = editTextBlock();
+    const { root, save } = settings();
+    const title = root.querySelector<HTMLInputElement>('input[type=text]')!;
+    title.value = 'My title';
+    title.dispatchEvent(new Event('input'));
+    await plugin.updateBlockConfig('s', { content: 'newer', _accentColor: '#112233', _gradientStart: '#222222', _gradientEnd: '#eeeeee' });
+    save();
+    expect(plugin.activeBlocks()[0].config).toMatchObject({
+      _titleLabel: 'My title', content: 'newer', _accentColor: '#112233', _gradientStart: '#222222', _gradientEnd: '#eeeeee',
+    });
+    await view.onClose();
+  });
+
+  it('keeps the draft open and preserves live text if the same field changed twice', async () => {
+    const { plugin, view, settings } = editTextBlock();
+    const modal = settings();
+    const field = modal.content();
+    field.value = 'my draft';
+    field.dispatchEvent(new Event('input'));
+    await plugin.updateBlockConfig('s', { content: 'saved elsewhere' });
+    modal.save();
+    expect(plugin.activeBlocks()[0].config.content).toBe('saved elsewhere');
+    expect(modal.root.contains(field)).toBe(true);
+    expect(field.value).toBe('my draft');
+    expect(Notice.messages.at(-1)).toMatch(/changed/i);
+    await view.onClose();
+  });
+
   it('shows the synced layout without writing back the positions it measures, so two running devices cannot rewrite each other forever', async () => {
     BlockRegistry.register({
       type: 'static-text', displayName: 'Text', defaultConfig: {}, defaultSize: { w: 1, h: 3 }, autoHeight: true,
@@ -382,6 +445,41 @@ describe('commandTarget (N22)', () => {
 describe('data.json changed on disk: races and key-store failures', () => {
   beforeEach(() => { document.body.empty(); registerBlocks(); Notice.messages = []; });
   afterEach(() => { vi.restoreAllMocks(); });
+
+  it('only applies the newest external notification if the first read finishes last', async () => {
+    const view = fakeView();
+    const { plugin, disk } = pluginWithDisk({ ...getDefaultLayout(), columns: 2 }, [view]);
+    let release!: (value: LayoutConfig) => void;
+    vi.spyOn(plugin, 'loadData').mockImplementationOnce(() => new Promise<LayoutConfig>(r => { release = r; }));
+    const first = plugin.onExternalSettingsChange();
+    await Promise.resolve();
+    await plugin.onExternalSettingsChange();
+    release({ ...getDefaultLayout(), columns: 4 });
+    await first;
+    expect(plugin.layout.columns).toBe(disk().columns);
+    expect(view.reloads).toBe(1);
+  });
+
+  it('accepts a remote restore of the last local file after an intervening sync', async () => {
+    const { plugin, setDisk, disk } = pluginWithDisk(getDefaultLayout());
+    await plugin.saveLayout({ ...getDefaultLayout(), columns: 4 });
+    const restored = disk();
+    setDisk({ ...restored, columns: 5 });
+    await plugin.onExternalSettingsChange();
+    expect(plugin.layout.columns).toBe(5);
+    setDisk(restored);
+    await plugin.onExternalSettingsChange();
+    expect(plugin.layout.columns).toBe(4);
+  });
+
+  it('keeps the previous layout and tells the user if the sync read rejects', async () => {
+    const { plugin } = pluginWithDisk(getDefaultLayout());
+    const before = plugin.layout;
+    vi.spyOn(plugin, 'loadData').mockRejectedValueOnce(new Error('locked'));
+    await plugin.onExternalSettingsChange();
+    expect(plugin.layout).toBe(before);
+    expect(Notice.messages.at(-1)).toMatch(/could not read/i);
+  });
 
   it('keeps a layout saved here while the synced file was being read, so memory and disk agree', async () => {
     const local = { ...getDefaultLayout(), blocks: [block('c', 'clock')], mobileBlocks: [] };
@@ -500,6 +598,50 @@ describe('block names (M101)', () => {
 });
 
 describe('the save path (M121)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    _resetDeviceKeyCache();
+  });
+
+  it('reports the individual failed save and still executes the next queued write', async () => {
+    const { plugin, disk } = pluginWithDisk(getDefaultLayout());
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(plugin, 'saveData').mockRejectedValueOnce(new Error('disk full'));
+    const first = plugin.saveLayout({ ...getDefaultLayout(), columns: 4 });
+    const second = plugin.saveLayout({ ...getDefaultLayout(), columns: 5 });
+    expect(await Promise.all([first, second])).toEqual(['failed', 'saved']);
+    expect(disk().columns).toBe(5);
+  });
+
+  it.each(['reject', 'unreadable'])('does not replace a voice key when the prior read fails (%s)', async mode => {
+    const previous = { ...getDefaultLayout(), blocks: [block('v', 'voice-dictation', { config: { apiKey: 'enc:v1:AAAA:BBBB' } })] };
+    const { plugin, disk } = pluginWithDisk(previous);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const read = vi.spyOn(plugin, 'loadData');
+    if (mode === 'reject') read.mockRejectedValueOnce(new Error('locked'));
+    else read.mockResolvedValueOnce(undefined);
+    const next = { ...previous, blocks: [block('v', 'voice-dictation', { config: { apiKey: 'test-new' } })] };
+    expect(await plugin.saveLayout(next)).toBe('failed');
+    expect(disk()).toEqual(previous);
+    expect(plugin.layout).toBe(next);
+  });
+
+  it('warns once when a new key stays in memory and retries on a later save', async () => {
+    _resetDeviceKeyCache();
+    Notice.messages = [];
+    vi.stubGlobal('indexedDB', undefined);
+    const { plugin, disk } = pluginWithDisk(null);
+    const next = { ...getDefaultLayout(), blocks: [block('v', 'voice-dictation', { config: { apiKey: 'test-in-memory' } })] };
+    expect(await plugin.saveLayout(next)).toBe('key-not-saved');
+    expect(await plugin.saveLayout(next)).toBe('key-not-saved');
+    expect(disk().blocks[0].config.apiKey).toBe('');
+    expect(Notice.messages.filter(m => /key.*only.*memory/i.test(m))).toHaveLength(1);
+    vi.unstubAllGlobals();
+    expect(await plugin.saveLayout(plugin.layout)).toBe('saved');
+    expect(disk().blocks[0].config.apiKey).toMatch(/^enc:v1:/);
+  });
+
   it('writes nothing while a broken data.json could not be backed up, and resumes once it is', async () => {
     Notice.messages = [];
     const { plugin, disk } = pluginWithDisk({ ...getDefaultLayout(), columns: 3 });
@@ -508,7 +650,7 @@ describe('the save path (M121)', () => {
       allowWrite: async () => (allowed ? { allowed: true, backupPath: '.obsidian/plugins/homepage-blocks/data.json.invalid' } : { allowed: false, backupPath: null }),
     };
 
-    await plugin.saveLayout({ ...getDefaultLayout(), columns: 5 });
+    expect(await plugin.saveLayout({ ...getDefaultLayout(), columns: 5 })).toBe('blocked');
     expect(disk().columns).toBe(3);
 
     allowed = true;

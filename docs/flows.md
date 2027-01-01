@@ -64,9 +64,10 @@ The rules that every flow below relies on:
 - `saveLayout` assigns `this.layout = layout` **synchronously**, before it queues the write (`src/main.ts:461`). Any later `activeBlocks()` read sees the new layout at once, before anything reaches disk.
 - Writes run one at a time on `savePromise`. Each queued write persists the object it was given, not `this.layout` at run time (`src/main.ts:464-478`). After each write, `lastWrittenJson` records what was written, so the change event of this device's own save can be recognised (§12).
 - What is written is `toStoredLayout(persistableLayout(layout))` (`src/main.ts:476`, `src/validation.ts:477`): the blocks and top-level fields that a newer plugin version wrote, which this version keeps aside in `layout.preserved`, go back to the end of their block arrays and to the top level, so a synced device running an older version does not delete them (M58, §1).
-- The chain never rejects. On a failure it logs `console.error` with only the error message and shows one Notice until the next success (`src/main.ts:479-494`).
+- `saveLayout` resolves to `saved`, `blocked`, `failed` or `key-not-saved`. Later writes continue even after a failure. The error log includes only the error name and one Notice appears until the next successful save.
 - Platform routing is done by `GridLayout.buildLayoutUpdate` (`src/GridLayout.ts:685-699`) and `saveActiveBlocks` (`src/main.ts:591-596`). Both write `mobileBlocks` when `isMobileActive()` is true (`src/main.ts:404-406`); only `buildLayoutUpdate` also routes a column count, to `mobileColumns`.
-- `persistableLayout` first puts back, for each plaintext `apiKey` this device already encrypted or decrypted, that same ciphertext (`withKnownCiphertext`, M57). An unchanged key therefore costs no encryption, no read of `data.json` and no change to the file, so drags and auto-height persists write the same key bytes. Only a key typed since is encrypted, after a read of the file on disk for the refuse-to-downgrade check (`src/utils/apiKeyLayout.ts:31-58`).
+- `persistableLayout` reuses known ciphertext, so an unchanged key skips the disk read and encryption (M57). A new key requires a read of the previous layout. If encryption then fails, the saved layout keeps the previous ciphertext and its original provider or an empty field. The new key stays in memory. A Notice warns of the failure and the next save retries.
+- A voice block binds each key to its provider. Switching providers disables recording until the selected service has a matching key. Stop confirms the recording, so closing the homepage during transcription still allows the note to be saved. See [Voice notes](blocks.md) for the recovery paths.
 - A save does not re-render other open homepage views by itself. A view re-renders through its own `GridLayout`, or through `HomepageView.reload()` (`src/HomepageView.ts:105-109`). `reload()` is called by the settings tab (`src/settings/HomepageSettingTab.ts:45-51`), by the end of another view's edit session (§4.5), by `onExternalSettingsChange` (§12), and by `followRename` after a rename changed a block's config (every view not being edited, §1).
 
 ---
@@ -125,7 +126,7 @@ flowchart TD
 
 Observed:
 
-- `readPriorLayout` calls `loadData()` again, but only as the apiKey refuse-to-downgrade lookup inside a save that encrypts a new key (`src/main.ts:582-589`). A `data.json` that sync changes after load is loaded again by `onExternalSettingsChange` (§12).
+- `readPriorLayout` calls `loadData()` only during a save that needs fresh encryption. A missing file returns `null`. If reading throws or the result has an invalid top-level shape, the job returns `failed` and leaves the previous file untouched.
 - A missing or `null` `blocks` field silently yields the demo blocks (`src/validation.ts:271`, `45`). A `blocks` or `mobileBlocks` field that is present, not `null` and not an array reports `unusable` (`src/validation.ts:429`).
 - While the guard is pending, every `saveLayout` retries the backup first and writes nothing until the backup succeeds or `data.json` no longer exists (`src/utils/loadRecovery.ts:121-135`). The first successful retry shows a Notice (`src/main.ts:469`).
 - The view, commands and ribbon are registered only after the awaits in steps 4-12. The rename listener of step 3 is registered before them. A rename that fires before step 10 runs against the default layout the plugin starts with, which holds no embedded note, so it changes and saves nothing and is not followed (*inferred*).
@@ -240,9 +241,9 @@ A render with `isInitial = false` keeps what the re-render would otherwise lose:
 1. Sets `phase = Initializing` (`425`). This suppresses `dragstop`/`resizestop` persistence while GridStack adjusts during `load()`.
 2. Builds widget items with no content (`429-445`):
    - `w = min(instance.w, columns)` and `maxW = columns`.
-   - `h = COMPACT_EDIT_H` (2) for auto-height blocks in edit mode (`21`).
+   - `h = COMPACT_EDIT_H` (2) for automatic cards in edit mode when `compactLayout` is enabled (`21`, `436`).
    - Otherwise, in view mode, `h = viewModeHeight(instance)`: 1 for a collapsed block, `_expandedH` for a collapsed block whose title is hidden, `instance.h` for the rest (`src/grid/CollapseToggle.ts:33-38`). In edit mode a collapsed block with a visible title keeps its stored `h` (`430-433`).
-3. Runs `packRows(items, columns, priority)` when `editMode || layout.compactLayout`. It mutates the item copies only (`451-453`, `src/grid/packing.ts:21-99`).
+3. With `layout.compactLayout` enabled, `packRows(items, columns, priority)` mutates only widget copies (`443-446`, `src/grid/packing.ts:21-99`). Free placement keeps saved gaps.
 4. Sets `effectiveColumns = columns` and toggles `hp-single-column` for 1 column in view mode only (`455-458`). In edit mode a one-column grid keeps GridStack's own positioning: the class's flex layout pinned a dragged item to the top, so every drag was saved as "move to top" (M25).
 5. `new GridStack(gridEl, { column, cellHeight: 80, margin: 8, mode: 'float', animate: true, staticGrid: !editMode || inPopout(), removable: false, handleClass: 'block-move-handle', resizable: { handles: 'e,s,se' } })` (`460-474`): the constructor, not `GridStack.init`, which is typed `GridStack | null`, and teardown's `destroy()` already removes the element's previous grid. `inPopout()` is true when the grid's window is not the main one (§4.1). Then `disableGridStackDomSort` turns off GridStack's own DOM sort: it re-appends every item after a layout change, and without `moveBefore` (Safari, iOS, Chromium before 133) that reloads each iframe (M78). Last, `load(items)` (`475-477`).
 6. Calls `mountBlock` for each block (`481-483`, below).
@@ -278,7 +279,7 @@ sequenceDiagram
   alt zero blocks
     G->>G: renderEmptyState()
   else one or more blocks
-    G->>G: phase = Initializing, build items, packRows if edit or compactLayout
+    G->>G: phase = Initializing, build items, packRows if compactLayout
     G->>GS: new GridStack(gridEl, opts), disableGridStackDomSort, load(items)
     loop each block
       G->>G: buildBlockWrapper()
@@ -350,7 +351,7 @@ stateDiagram-v2
   View --> Edit: FAB or toggle-edit-mode, no other view editing, setEditMode(true), snapshot
   Edit --> Edit: dragstop or resizestop, persist()
   Edit --> Edit: move, duplicate, gear Save, remove, column change
-  Edit --> View: Done or reload(), flush then repackEditLayout, other views reload
+  Edit --> View: Done or reload(), flush then repackEditLayout if compact, other views reload
   Edit --> View: Discard, restore snapshot and columns, no flush, no repack, other views reload
   Edit --> [*]: tab closed, neither Done nor Discard, other views reload
 ```
@@ -366,11 +367,11 @@ Triggers:
 3. `grid.setEditMode(true)` (`src/EditToolbar.ts:64`; `src/GridLayout.ts:214-274`):
    1. `derivedPersistHeld` is cleared (`218`, §12).
    2. If a `sync` persist is pending, it is cancelled and run now with `tryPersist('entering edit mode')`, against the current, possibly narrowed, columns (`223-226`).
-   3. `editMode = true` and `effectiveColumns = canonicalColumns` (`250-255`). `setStatic(false)` runs on the old grid, or `setStatic(true)` in a pop-out window (`256-258`).
+   3. Sets `editMode = true` and `effectiveColumns = canonicalColumns` (`250-255`). Drag and resize handles are created only on the new editor grid.
    4. **In a pop-out window**, a Notice says that dragging and resizing don't work there and that the arrow buttons on each block reorder them. GridStack binds its pointer listeners to the main window's document, so a drag there did not work and could leave its drag state stuck for the main window; the grid stays static, and Move up/down still work (M29, `203-205`, `259-261`).
    5. `render(activeBlocks(), activeColumns())` (`269`):
-      - auto-height blocks get `h = 2`;
-      - the items are always packed;
+      - compact layouts use two rows for automatic placeholders and pack row groups,
+      - free placement keeps the stored heights and spaces,
       - `staticGrid` is false (true in a pop-out window);
       - a one-column grid gets no `hp-single-column` (§3, M25);
       - blocks render as placeholders with handle bars;
@@ -386,9 +387,9 @@ Triggers:
 |---|---|---|---|---|
 | Drag | GridStack `dragstart` adds `hp-dragging`; `dragstop` removes it (`src/GridLayout.ts:504-513`). While zoomed, `dragstart` also holds the wheel on the view (a non-passive `wheel` listener that calls `preventDefault`) until `dragstop` or teardown (M26) | node `x`/`y` | `persist()` if `Ready && editMode` | no |
 | Resize | `resizestop` (`src/GridLayout.ts:515-519`) | node `w`/`h`. Auto-height blocks resize horizontally only, because CSS hides their `s`/`se` handles (`styles.css:2547-2551`) | `persist()`, then `updateCompactSizeLabels()` | no |
-| Move up / down | `swapWithNeighbor` (`src/grid/EditHandleBar.ts:224-254`) | swaps `x`/`y` with the previous or next block in `(y, x)` order of the saved layout; `x` is clamped to `activeColumns() - w` | emit | yes; the scroll position and the focused button are kept (§3) |
+| Move up / down | `swapWithNeighbor` (`src/grid/EditHandleBar.ts:205-230`) | Reorders neighbors in saved `(y, x)` order. A same-row swap preserves outer edges and the gap. Cards move down only to prevent collisions. | emit | yes, preserving scroll and focus (§3) |
 | Duplicate | `src/grid/EditHandleBar.ts:74-91` | appends `structuredClone(current)` with a new id at `y + h`. The whole config is copied, `apiKey` included. Refused with a Notice at 100 blocks (`canAddBlock`, M8) | emit | yes, and scrolls to it |
-| Remove | `src/grid/EditHandleBar.ts:138-208` | `RemoveBlockConfirmModal` (Cancel is focused), then `removeWidget` and `compact()` in a `batchUpdate`. Writes the compacted node positions: `x,y,w` for auto-height blocks, all four for fixed ones | emit | only when the last block was removed |
+| Remove | `src/grid/EditHandleBar.ts:129-171` | Confirms removal, runs `removeWidget` and optionally `compact()` in one batch, then merges remaining positions through `LayoutPersister.readGridPositions`. | emit | only after removing the last block |
 | Gear | §6 | config replaced | emit | yes |
 | Column select | `setColumns(n)` (`src/GridLayout.ts:306-321`) | flushes an in-flight drag, sets `w = min(w, n)` (**`x` is not clamped**), writes `columns` or `mobileColumns`. The `change` handler does nothing outside edit mode (M30) | emit | yes |
 | Zoom slider, 0.1 to 1 | `setZoom` (`src/GridLayout.ts:324-346`) | CSS `transform: scale()` only. The scale is kept in `GridLayout.zoom` and applied again after every edit-mode render (M71). Below 1, GridStack's edge auto-scroll during a drag is turned off (`opts.draggable.scroll = false`): the transform makes the grid the containing block of the fixed drag helper, so a scroll mid-drag moved the block away from the pointer (M26) | none | no |
@@ -396,10 +397,10 @@ Triggers:
 
 The handle bar wraps onto a second line in a narrow card instead of clipping its controls (`flex-wrap: wrap`, M28, `styles.css:2714`), and the column picker stays visible on narrow screens.
 
-`LayoutPersister.persist()` (`src/grid/LayoutPersister.ts:57-123`):
+`LayoutPersister.persist()` uses the same `readGridPositions` as Remove (`src/grid/LayoutPersister.ts:58-132`).
 1. It reads every GridStack node into `posMap`, clamping `w` and `x` to `effectiveColumns`.
 2. It writes only if some block changed.
-3. In edit mode `effectiveColumns === canonicalColumns`, so it writes `x,y,w` for auto-height blocks and `x,y,w,h` for fixed ones. A collapsed block with a visible title is drawn at its stored `h` in edit mode, so its resize is saved too; in view mode its one-row node height is never written back (`src/grid/LayoutPersister.ts:31-34`, [api/grid.md](api/grid.md) §7).
+3. In edit mode, `effectiveColumns === canonicalColumns`. Automatic cards persist `x,y,w` and fixed cards also persist `h`. Resizing a folded fixed card updates both `h` and `_expandedH` (`src/grid/LayoutPersister.ts:119-131`, [api/grid.md](api/grid.md) §7).
 
 ### 4.3 Done
 
@@ -407,9 +408,9 @@ The handle bar wraps onto a second line in a narrow card instead of clipping its
 
 1. `editMode = false`, both snapshots are dropped, and `zoomScale = 1` (`src/EditToolbar.ts:58-63`).
 2. `grid.setEditMode(false)`:
-   1. **Flush** (`src/GridLayout.ts:235-237`). If `Ready`, `tryPersist('edit-mode exit')` writes the live node positions, including the y values packed for edit mode.
-   2. **Repack** (`238-247`). `repackEditLayout(activeBlocks(), canonicalColumns, priority)` re-packs with the real `h` values and emits (`src/grid/packing.ts:107-111`). It reads the flushed positions, because `onLayoutChange` assigned `plugin.layout` synchronously.
-   3. `editMode = false`, `setStatic(true)`, a view-mode render, then `setZoom(1)` (`250-273`).
+   1. **Flush** (`src/GridLayout.ts:235-237`). If `Ready`, `tryPersist('edit-mode exit')` saves the live positions.
+   2. **Compact layouts only** (`238-247`). `repackEditLayout(activeBlocks(), canonicalColumns, priority)` restores full card heights for packing and emits the result (`src/grid/packing.ts:107-111`).
+   3. Sets `editMode = false`, renders a static grid in view mode and calls `setZoom(1)` (`250-270`).
 3. `syncVisibility()`, which makes the hidden toolbar `inert` again, so its controls leave the Tab order (M30), and `renderToolbar()`.
 4. `session.ended()`: every other homepage view reloads and shows the layout just saved (`src/EditToolbar.ts:83`, `src/HomepageView.ts:55`).
 
@@ -435,8 +436,10 @@ sequenceDiagram
     T->>G: setEditMode(false)
     G->>G: persist() live node positions
     G->>P: onLayoutChange(flushed layout)
-    G->>G: repackEditLayout(activeBlocks, canonicalColumns)
-    G->>P: onLayoutChange(repacked layout)
+    opt compactLayout
+      G->>G: repackEditLayout(activeBlocks, canonicalColumns)
+      G->>P: onLayoutChange(repacked layout)
+    end
     G->>G: render view mode, setZoom(1)
   else Discard
     U->>T: click discard
@@ -529,25 +532,10 @@ Observed:
 
 Entry: the gear button in the edit-mode handle bar (`src/grid/EditHandleBar.ts:94-135`). Handle bars exist only in edit mode, so `host.blocks.get(id).block` is always `null` and a temporary block is always created.
 
-1. The click handler returns if the block has no `host.blocks` entry. It builds an `onSave` callback (`99-107`).
-2. Temporary block: `factory.create(app, instance, plugin)` with the render-time `instance`. It is never `load()`ed (`109-116`).
-3. `new BlockSettingsModal(app, instance, block, cfg => { teardownTempBlock(); onSave(cfg); })`. The modal's `onClose` is wrapped to unload the temporary block on Cancel, Esc or X as well (`117-134`).
-4. `BlockSettingsModal.onOpen` (`src/modals/BlockSettingsModal.ts:49-124`):
-   1. Sets `draft = structuredClone(instance.config)` (`54`), and `blockTitle` to the title the block draws by default (`blockTitle()` in `src/blockMeta.ts`; `''` for Clock, Greeting and Spacer, which draw no header) (`57-58`).
-   2. Sets the dirty flags (`60-63`):
-      - `accentDirty` is true when `_accentColor` is a non-empty string;
-      - `gradDirty` is true when both `_gradientStart` and `_gradientEnd` are `#rrggbb`.
-   3. Builds a live preview card that `refreshPreview` restyles with `applyBlockStyling` (`67-92`). The preview hides its header for a block that draws none.
-   4. Builds the tab bar Header / Body / Card / Content (`95-109`) and the Save and Cancel buttons (`115-121`).
-5. Each tab edits `draft` in place. `switchTab` rebuilds the tab body from `draft` (`126-139`). For a block that draws no header, the Header tab shows only "This block has no title." (M104, `141-146`). The Content tab calls `block.renderContentSettings(body, draft)`; when that renders nothing, it shows "This block has no content settings." (`418-429`).
-6. **Save** runs `commit()` (`431-436`):
-   1. Sets `_accentColor = ''` unless `accentDirty`.
-   2. Sets `_gradientStart = _gradientEnd = ''` unless `gradDirty`.
-   3. Calls `onSave(draft)`, then `close()`.
-7. `onSave` in the handle bar (`101-107`):
-   1. `activeBlocks().map(b => b.id === id ? { ...b, config } : b)` replaces the **whole** config.
-   2. `emitLayout(buildLayoutUpdate(...))`, then `triggerRerender()`.
-8. **Cancel**, Esc or X calls `close()`. The draft is dropped, and the temporary block is unloaded by the wrapped `onClose`.
+1. Read the current block by ID from `activeBlocks()` and verify the corresponding grid entry. Create and load the temporary block for its content settings.
+2. `BlockSettingsModal` clones the current config. The Header, Body, Card and Content tabs edit that draft. `refreshPreview` applies the shared styling. The Content tab delegates to `renderContentSettings`.
+3. On Save, `mergeSettings` applies only fields changed since opening. An edit to the same field elsewhere, a concurrent change to the credentials, or a stale grid entry leaves the draft open and shows a Notice.
+4. A successful merge emits the layout and triggers a render. Closing the modal unloads the temporary block. Cancel, Esc and X discard the draft.
 
 ```mermaid
 sequenceDiagram
@@ -558,26 +546,29 @@ sequenceDiagram
   participant G as GridLayout
   participant P as Plugin
   U->>HB: gear click
-  HB->>B: factory.create(render-time instance)
+  HB->>B: factory.create(current instance) and load()
   HB->>M: open()
   M->>M: draft = structuredClone(instance.config)
   U->>M: edit Header, Body, Card tabs
   M->>B: renderContentSettings(body, draft) on the Content tab
   U->>M: Save
-  M->>M: commit(): reset untouched accent and gradient keys
   M->>HB: onSave(draft)
-  HB->>B: unload()
-  HB->>G: emitLayout(block.config = draft)
-  G->>P: onLayoutChange then saveLayout
-  HB->>G: triggerRerender()
+  alt changed fields conflict or block closed
+    HB-->>M: false, keep draft open
+  else merge succeeds
+    HB->>G: emitLayout(merged config)
+    G->>P: onLayoutChange then saveLayout
+    HB->>G: triggerRerender()
+    M->>B: unload on close
+  end
 ```
 
 Observed:
 
-- Save writes `_accentColor` as `''` unless it held a non-empty string at open or was picked in the modal, and writes both gradient keys as `''` unless both held `#rrggbb` at open or a gradient color was picked. A config that never had these keys gains them as empty strings.
+- Untouched colour keys remain absent when the block has no custom colours.
 - **Clear accent color** and **Clear gradient** reset the pickers to their seed colours before they clear the draft: a picker's `setValue` fires its `onChange`, which wrote the seed back and marked the key dirty, so a cleared accent or gradient was saved anyway (M10, `313-317`, `323-325`).
 - Changing one gradient colour while the gradient is not yet dirty also takes the colour the other picker shows into the draft, so one changed colour gives the gradient the preview shows instead of none (M105, `265`, `277`).
-- Because the whole config is replaced, keys missing from the draft are removed. The draft starts from the config at the last edit-mode render.
+- Removing a field from the draft clears it on save, provided the same field did not change elsewhere.
 - The shared `_` keys, their ranges and defaults are listed in [styling.md](styling.md).
 
 ---
@@ -600,7 +591,7 @@ Requests:
 | Source | Cite |
 |---|---|
 | `mountBlock` after a view-mode render: immediately for a sync render, after resolution for an async one | `src/GridLayout.ts:623-640` |
-| The DOM event `request-auto-height` (bubbling) caught on the grid item. `BaseBlock.requestAutoHeight()` dispatches it after `scheduleRender` completes (not after a failed re-render, which shows an error hint), from `observeWidthForAutoHeight`'s rAF-throttled ResizeObserver, from `observeSizeForAutoHeight`'s, after a StaticText inline save, and at the end of every `RandomNoteBlock` content render. The listener re-resolves the block from `activeBlocks()` and re-checks `shouldAutoHeight` on every event | `src/blocks/BaseBlock.ts:146-224`, `src/blocks/RandomNoteBlock.ts:188`, `src/GridLayout.ts:599-606` |
+| The DOM event `request-auto-height` (bubbling) caught on the grid item. `BaseBlock.requestAutoHeight()` dispatches it when a scheduled render succeeds and its generation is still current, from `observeWidthForAutoHeight`'s rAF-throttled ResizeObserver, from `observeSizeForAutoHeight`'s, after a StaticText inline save while mounted, and at the end of every `RandomNoteBlock` content render. The listener re-resolves the block from `activeBlocks()` and re-checks `shouldAutoHeight` on every event | `src/blocks/BaseBlock.ts:161-243`, `src/blocks/RandomNoteBlock.ts:186`, `src/GridLayout.ts:599-606` |
 | `observeSizeForAutoHeight(el)` on the measured element of Static Text and of an Embedded Note in `grow` mode: any change of its width **or height** after mount, such as an image that loads late, a folded callout opened or a Dataview refresh, asks for a new measurement without a re-render (M34) | `src/blocks/BaseBlock.ts:209-221`, `src/blocks/StaticTextBlock.ts:75`, `src/blocks/EmbeddedNoteBlock.ts:97` |
 | Widening back to the canonical column count | `src/grid/ResponsiveColumns.ts:172` |
 | Narrowing to two or more columns | `src/grid/ResponsiveColumns.ts:196-202` |
@@ -608,20 +599,10 @@ Requests:
 `AutoHeightManager` (`src/grid/AutoHeight.ts`):
 
 1. `request(gsEl, instance)` stores the entry in `pending`, keyed by block id, and schedules the rAF `autoHeight`. Requests made in the same frame share one batch (`54-57`).
-2. `runBatch()` (`59-90`):
-   1. Returns if the phase is `Destroyed` or there is no grid.
-   2. With `effectiveColumns === 1`, clears the queue and returns; flex CSS sizes the blocks (`66-69`).
-   3. Snapshots and clears the queue (`71-72`). The grid stays static: GridStack's `update()`, `batchUpdate()` and `compact()` do not read `staticGrid` (`74-76`).
-   4. Calls `measureAndResize` for each entry (`77-80`).
-   5. If any row count changed: `host.repackGridNodes()`, then `host.persistLayoutDebounced()` (`82-89`).
-3. `measureAndResize(gsEl, instance)` (`96-160`):
-   1. Skips a disconnected item, a `block-collapsed` wrapper, or an item without `[data-auto-height-content]` or `.block-header-zone` (`98-110`).
-   2. Adds `hp-no-transition` and `hp-auto-rows` to `.block-content`, so that `grid-template-rows: max-content` applies. It reads `offsetHeight` of the content element and the header zone, removes the classes and forces a reflow (`117-131`).
-   3. Returns `false` if the content height is `0` (`140`).
-   4. Computes `totalH = headerH + wrapper vertical padding + contentH + gap * (divider ? 2 : 1) + margin * 2 + 4` and `rows = max(1, ceil(totalH / cellHeight))` (`135-151`).
-   5. If `rows` differs from the node's `h`, calls `gridStack.update(gsEl, { h: rows })` and returns `true` (`153-158`).
-4. `repackGridNodes()` runs non-reflow `packRows` over the live nodes at `effectiveColumns` and applies **only `y`** (`src/GridLayout.ts:741-745`, `src/grid/LayoutPersister.ts:146-161`). It runs whatever the `compactLayout` setting.
-5. `persistLayoutDebounced()` returns at once while the grid holds derived persists (a redraw of a `data.json` from another device, §12). Otherwise `persistDebounced()` schedules the `sync` timeout of 50 ms, which calls `persist()` (`src/GridLayout.ts:732-735`, `src/grid/LayoutPersister.ts:130-134`). What it writes is set out in the table below.
+2. `runBatch()` (`59-113`) skips destroyed grids and lets CSS size single-column layouts. The queue is cleared before measurement. Disconnected items, collapsed cards and cards missing a measurement element or header are skipped.
+3. All eligible cards get `hp-no-transition` and `hp-auto-rows`. The manager measures every content element and header before updating any card. For positive content heights, `rowsFor()` adds header height, vertical padding, gaps, margins and a 4 px buffer, then rounds up to whole rows (`115-132`). One shared reflow restores the rows before transitions resume.
+4. If any height changed, one GridStack batch updates the affected cards. With `compactLayout` enabled, `repackGridNodes()` applies changed `y` coordinates within that batch. Free placement relies on GridStack collision handling and leaves other gaps alone (`src/GridLayout.ts:738-744`, `src/grid/LayoutPersister.ts:155-168`).
+5. `persistLayoutDebounced()` returns at once while the grid holds derived persists (a redraw of a `data.json` from another device, §12). Otherwise `persistDebounced()` schedules the `sync` timeout of 50 ms, which calls `persist()` (`src/GridLayout.ts:727-733`, `src/grid/LayoutPersister.ts:140-144`). What it writes is set out in the table below.
 
 | Pane width vs saved columns | Auto-height block, or collapsed block | Other (fixed-height) block | Cite |
 |---|---|---|---|
@@ -635,22 +616,22 @@ flowchart TD
   R1["view-mode render settles"] --> Q["AutoHeightManager.request()<br/>pending by id, rAF autoHeight"]
   R2["request-auto-height event<br/>(scheduleRender, width and size observers,<br/>inline save, RandomNote render)"] --> L{"live block still<br/>auto-height?"}
   L -- "yes" --> Q
-  R3["restoreCanonicalLayout,<br/>packForNarrowLayout (2+ columns)"] --> Q
+  R3["projectLayout (2+ columns)<br/>or reopen an automatic card"] --> Q
   Q --> B0{"phase not Destroyed<br/>and a grid?"}
   B0 -- "no" --> Z0["return, queue kept"]
   B0 -- "yes" --> B{"effectiveColumns above 1?"}
   B -- "no" --> Z["drop queue"]
-  B -- "yes" --> M["measureAndResize each:<br/>skip collapsed, max-content read,<br/>rows = ceil(totalH / 80)"]
+  B -- "yes" --> M["Measure all eligible cards<br/>before any grid changes"]
   M --> C{"any h changed?"}
   C -- "no" --> E["batch done"]
-  C -- "yes" --> RP["repackGridNodes(): y only"]
+  C -- "yes" --> RP["One batch updates heights<br/>and repacks compact layouts"]
   RP --> PD["persistLayoutDebounced(): 50 ms sync,<br/>skipped while derived persists are held"]
   PD -.-> PS["persist(), section 0"]
 ```
 
 Observed:
 
-- Edit-mode placeholders never request measurement. The listener and requests are wired only in the view-mode branch of `mountBlock` (`src/GridLayout.ts:589-640`). Their height is `COMPACT_EDIT_H`.
+- Edit-mode placeholders request no measurements. Automatic placeholders use `COMPACT_EDIT_H` only in compact layouts (`src/GridLayout.ts:426-446`).
 - Which element a block marks decides what grows. A single text quote in Quotes (`maxItems: 1`, text source, `heightMode: 'extend'`) marks its card, so it grows like the other quote modes instead of being clipped at 3 rows (M36, `src/blocks/QuotesListBlock.ts:146-151`).
 - A gallery measures only after its images settle. A fixed-height gallery is not measured and waits for none of its images or videos; an auto-height one waits at most 8 s per image (`IMAGE_WAIT_MS`), so a host that never answers does not hold the render, and the width observer measures again later (M42, `src/blocks/ImageGalleryBlock.ts:190-201`, `384`, `439`).
 - `LayoutPersister` never writes an auto-height block's `h`. Each render starts from the stored `h` and re-measures.
@@ -687,12 +668,13 @@ The CSS `@container homepage` breakpoints (`styles.css:3207`, `3236`, `3326`, `3
 
 1. Sets `effectiveColumns = next`.
 2. Cancels the `autoHeight` rAF and the `sync` timeout, and clears the pending measurements. The pending persist is dropped, not flushed (`114-116`).
-3. Turns GridStack's animation off for the change (`122-123`). The auto-height requests that `restoreCanonicalLayout` makes are measured on the next frame, and a width still inside GridStack's 0.3 s transition would be measured instead; coming back from one column, the text is then measured too wide and the card saved too short.
+3. Disables GridStack animation while the width changes, so next-frame measurements use the final width (`122-123`).
 4. Toggles `hp-single-column` for `next === 1`. The CSS then lays the grid out as a flex column and overrides GridStack's inline geometry (`127`, `styles.css:3102-3142`).
 5. Calls `gridStack.column(next, 'none')` (`131`).
-6. Branches on `next`:
-   - **Back to canonical:** `restoreCanonicalLayout` (`154-173`). Inside `batchUpdate`, each block gets its saved `x`, `y`, `w` (clamped) and `maxW`. Fixed-height blocks also get `viewModeHeight` (their saved `h`, or one row when collapsed). Every auto-height block is then re-requested.
-   - **Narrower:** `packForNarrowLayout` (`176-210`). It clamps `w`/`x` from the live nodes and runs `packRows(..., reflow = true)`, a greedy fill of the lowest column (`src/grid/packing.ts:27-51`). It then updates `w`, `x`, `y` and `maxW`. With 2 or more columns it re-requests every auto-height block at the new width (`196-202`); with 1 column, which CSS sizes, it puts the DOM in `(y, x)` order instead, moving only the items out of place (`orderChildren`, `206-209`, M78).
+6. `projectLayout` matches cards by ID and starts from saved `x`, `y` and `w` at every breakpoint. It retains measured automatic heights and uses `viewModeHeight` for fixed cards (`145-160`).
+   - At the canonical width it restores the initial layout, including row grouping when `compactLayout` is enabled.
+   - Narrower layouts clamp widths and run greedy `packRows(..., reflow = true)` in saved reading order (`src/grid/packing.ts:27-51`).
+   - One batch applies the result. With two or more columns, automatic cards get a new measurement. At one column `orderChildren` aligns the DOM with the packed order (`162-185`, M78).
 7. Reads `offsetWidth` so the new geometry is committed with no transition, then restores the animation setting (`138-145`).
 
 ```mermaid
@@ -705,15 +687,19 @@ flowchart TD
   RO["ResizeObserver on .homepage-view<br/>(ignored in edit mode and at width 0)"] --> D2{"next != effective?"}
   D2 -- "yes" --> A
   A --> X["cancel autoHeight rAF and sync,<br/>clear pending, animation off,<br/>toggle hp-single-column,<br/>gridStack.column(next, 'none')"]
-  X --> N{"next == canonical?"}
-  N -- "yes" --> RC["restoreCanonicalLayout():<br/>saved x,y,w (+h fixed),<br/>re-request auto-height"]
-  N -- "no" --> PN["packForNarrowLayout():<br/>greedy packRows(reflow),<br/>re-request auto-height if 2+ columns,<br/>orderChildren if 1 column"]
+  X --> P["projectLayout() from saved x, y, w"]
+  P --> N{"next == canonical?"}
+  N -- "yes" --> RC["Restore saved layout<br/>pack rows if compact"]
+  N -- "no" --> PN["Greedy pack in saved reading order"]
+  RC --> B["Apply one batch"]
+  PN --> B
+  B --> M["Measure at 2+ columns<br/>or reorder DOM at 1 column"]
 ```
 
 Observed:
 
 - Narrowing is display-only. While narrowed, `persist()` writes only fixed-height `h` values (§7 table), so the canonical positions stay intact.
-- `apply()` drops the measurements queued before the change, among them those that synchronous renders queued in `mountBlock` on an initial render in a narrow pane. `packForNarrowLayout` queues them again at the new width, so these blocks are measured without waiting for their own later events (`src/grid/ResponsiveColumns.ts:89-93`, `115-117`, `196-202`; `src/GridLayout.ts:636-640`).
+- `apply()` drops measurements queued at the previous width. `projectLayout` requests them again for two or more columns, including cards rendered synchronously when the pane opened narrow (`src/grid/ResponsiveColumns.ts:114-117,171-178`).
 - The two width reads differ: the initial one uses `clientWidth`, which includes padding, and the observer uses the content-box size (`src/grid/ResponsiveColumns.ts:67`, `90`). Near a breakpoint they can disagree.
 - A saved count of 1 (mobile) does not go through `apply`. `initGridStack` handles it directly (`src/GridLayout.ts:455-458`, `487-495`); in edit mode it then sets no `hp-single-column` (§3, M25).
 - In single column a card has no height of its own. An HTML block in document mode then sizes its frame to its document's height, unscaled, and a video keeps 16:9 (M38); outside single column the document is fitted again whenever its frame changes size, also after it loaded in a hidden tab (M37). In single column only a width change refits it: the frame's height is its own doing there, and refitting on it grew the frame on every round (`src/blocks/HtmlBlock.ts:137-191`, `styles.css:2276-2285`).
@@ -735,9 +721,9 @@ Preconditions:
    2. `gridStack.update(gsEl, { h: 1 })`.
    3. The block becomes `{ collapsed: true, _expandedH: liveH }` (`74-80`).
 4. **Expand:**
-   1. `origH` is the live block's `_expandedH` when that is a number `>= 1`, else `instance.h` (`83-85`).
+   1. `origH` comes from the live block’s `_expandedH` when it is at least 1, falling back to its current `h` (`84-88`).
    2. `gridStack.update(gsEl, { h: origH })`.
-   3. The block becomes `{ collapsed: false, h: origH }`. `_expandedH` is kept (`81-90`).
+   3. Both modes save `collapsed: false`. Fixed cards save `h: origH`. Automatic cards keep their stored `h` and request a new measurement (`89-95`).
 5. Calls `plugin.saveLayout(buildLayoutUpdate(newBlocks))` directly (`92`).
 
 A collapsed block always shows its chevron, with or without hover highlight (M79), and in single column it keeps no 60 px band below its header.
@@ -749,7 +735,7 @@ flowchart TD
   E -- "no" --> T["toggle block-collapsed,<br/>chevron, aria-expanded"]
   T --> D{"now collapsed?"}
   D -- "yes" --> CO["update(h: 1)<br/>collapsed: true, _expandedH: live h<br/>(stored h unchanged)"]
-  D -- "no" --> EX["update(h: _expandedH)<br/>collapsed: false, h: _expandedH"]
+  D -- "no" --> EX["Restore expanded height<br/>Save fixed h or remeasure automatic cards"]
   CO --> S["plugin.saveLayout(buildLayoutUpdate)"]
   EX --> S
 ```
@@ -757,8 +743,8 @@ flowchart TD
 Observed:
 
 - Collapse does not write `h: 1`. The height a collapsed block is drawn at does not depend on it: in view mode both the render and the widen-back to canonical columns use `viewModeHeight`, which gives a collapsed block one row whatever `h` holds (`src/grid/CollapseToggle.ts:33-38`, `src/GridLayout.ts:430-433`, `src/grid/ResponsiveColumns.ts:164-168`). Edit mode draws a collapsed block with a visible title at its stored `h`.
-- The row count of 1 never reaches disk. A view-mode persist keeps the stored `h` of a collapsed block, whose node shows the display height (`nodeShowsStoredHeight`, `src/grid/LayoutPersister.ts:31-34`, §7). `h` stays the expanded height, and `_expandedH` holds the height at the last collapse.
-- Collapsed wrappers are skipped by auto-height measurement (`src/grid/AutoHeight.ts:105-106`). Expanding requests no measurement, so an auto-height block keeps `_expandedH` rows until its next request.
+- A folded card’s one-row display height never overwrites its stored `h`. Resizing a folded fixed card in the editor updates both `h` and `_expandedH` (`src/grid/LayoutPersister.ts:119-131`).
+- The height manager skips folded wrappers. Opening an automatic card schedules a fresh measurement at the current width (`src/grid/AutoHeight.ts:75-83`, `src/grid/CollapseToggle.ts:84-94`).
 
 ---
 
@@ -778,10 +764,10 @@ The pencil button `.static-text-edit-btn` exists only in view mode; edit mode re
       - if the id is gone, logs `console.warn` and drops the patch;
       - otherwise shallow-merges the patch into the block's config, applies the same patch to the Discard snapshot of any edit session that started meanwhile (M52), and calls `saveActiveBlocks`, which calls `saveLayout`.
    3. `.finally` sets `inlineEditActive = false`.
-   4. `renderContent(el)` re-renders from `liveConfig()`, never from `this.instance`, which still holds the text from before the save (`src/blocks/BaseBlock.ts:45-53`).
-   5. `requestAutoHeight()` dispatches `request-auto-height`, which leads to §7.
-   6. A failure in the save or the re-render logs `[Homepage Blocks] StaticTextBlock failed to render:` and shows the error hint "Couldn’t render this content." (`showRenderFailure`, `45-48`, `140`).
-3. **Cancel**: the x button or Escape. Sets `inlineEditActive = false`, drops the draft record and re-renders the content; a render failure shows the same error hint (`143-147`, `155-157`).
+   4. If the original container is still mounted, `render(el)` calls `renderContent(el)` with the saved text from `liveConfig()` (`src/blocks/StaticTextBlock.ts:131-134`). A pending save can finish after unload without rendering again.
+   5. While mounted, `requestAutoHeight()` dispatches `request-auto-height` (§7).
+   6. A rejected save logs the failure and shows “Couldn’t save this content.” if the original container is still mounted. A render failure goes through `renderWithFallback`, which shows “Couldn’t render this content.” only if the generation is current.
+3. **Cancel** (the × button or Escape) clears `inlineEditActive`, drops the draft and renders the stored content. A current render failure shows the same rendering error (`src/blocks/StaticTextBlock.ts:141-145`).
 4. **Teardown with the editor open** (entering edit mode, `HomepageView.onOpen`/`reload()`, closing the tab): `StaticTextBlock.onunload` saves the draft with `saveActiveBlocks`, which updates `plugin.layout` synchronously (`15-34`). It skips the save when the text is unchanged, when the block is no longer in the layout, or when the stored text is no longer the one the editor opened with (a Reset, an Import or a `data.json` synced from another device replaced it).
 
 ```mermaid
@@ -799,9 +785,11 @@ sequenceDiagram
   P->>P: await savePromise, patch activeBlocks, saveLayout
   P-->>S: resolved
   S->>S: inlineEditActive = false
-  S->>S: renderContent() from liveConfig()
-  S->>G: request-auto-height event
-  G->>G: AutoHeightManager.request (section 7)
+  opt Original block is still mounted
+    S->>S: render() from liveConfig()
+    S->>G: request-auto-height event
+    G->>G: AutoHeightManager.request (section 7)
+  end
 ```
 
 Observed:
@@ -821,7 +809,7 @@ Both are buttons in the settings tab section "Export / import" (`src/settings/Ho
 
 1. Without `navigator.clipboard.writeText`, flashes "Clipboard unavailable".
 2. `structuredClone(plugin.layout)`: the in-memory layout, with plaintext keys where this device could decrypt them. Its `preserved` data (blocks and fields of a newer plugin version) is deleted: an import would drop it anyway (M58).
-3. Deletes `config.apiKey` and `config.customCss` from every block in `blocks` and `mobileBlocks`.
+3. Deletes `config.apiKey`, `config.apiKeyProvider` and `config.customCss` from every block in `blocks` and `mobileBlocks`.
 4. `writeText(JSON.stringify(layout, null, 2))`, then flashes "Copied!". Any throw flashes "Copy failed".
 
 The export holds the whole `LayoutConfig`: startup, display and responsive settings, and both block arrays.
@@ -835,7 +823,7 @@ Each step that can fail flashes its own label on the button (`419-447`):
 | `navigator.clipboard.readText` missing | – | "Clipboard unavailable" |
 | `await readText()` | throws (permission, no focus) | "Clipboard unavailable" |
 | `JSON.parse(text)` | throws | "Invalid JSON" |
-| `validateLayout(parsed, () => corrupt = true)` | well-formed JSON that is not a layout object | "Not a layout" |
+| Layout shape | missing or invalid block arrays | "Not a layout" |
 
 1. Reads the clipboard and parses it (`418-438`).
 2. `validateLayout` runs the same migration and clamping as at load; see [data-model.md](data-model.md) (`442-447`).
@@ -844,47 +832,48 @@ Each step that can fail flashes its own label on the button (`419-447`):
    - `_` keys with a validator are validated or clamped with `STYLE_RANGES`.
    - Unknown `_` keys are kept if their value is a primitive.
    - Any other key is kept only if the factory's `defaultConfig` declares it and the value's type matches the declared default; a key declared as `undefined` accepts only a string (M61, `src/utils/importSanitizer.ts:20-26`). A kept number is rounded and clamped to its range in `CONFIG_RANGES`, when the key has one (`clampConfigNumber`, `src/utils/importSanitizer.ts:112`, `src/utils/configRanges.ts:10-30`). Blocks clamp again where they read these values (`rangedNumber`).
-4. Builds the summary `"<n> block(s): <types>"` from the **desktop** array (`452-460`). It appends " · stripped N unsafe / unknown field(s)" when fields were stripped. It appends " · your saved API key will be removed" when any current block, in either array, has a non-empty `apiKey`, foreign ciphertext included.
+4. Show counts for both arrays and the imported block types. Report skipped blocks, stripped fields and whether a saved key will be removed.
 5. Opens `ConfirmImportModal(app, summary, findActiveContent(safe), onChoice)` (`463`). The modal lists every block that brings active content: Static Text `content`, HTML `html`, Voice Notes `noteTemplate` and `folder`, and each Bookmarks `url`, Button grid `link` and Quick links `path` whose scheme is not http(s) (`obsidian://` can overwrite a note, an OS handler can run a program; `LINK_LISTS`), with an excerpt. Its buttons are **Import all** (**Import** when nothing is active), **Import without content** (only with active content) and **Cancel** ([api/grid.md](api/grid.md) §16.3).
 6. On a choice (`463-468`):
    1. `finishEditSessions()` ends every open edit session as Done, so the session cannot later save its blocks over the imported layout.
-   2. `await saveLayout(choice === 'all' ? safe : withoutActiveContent(safe))`. `withoutActiveContent` resets every active-content key to its factory default (`src/utils/importSanitizer.ts:201-219`), and empties the link of each Bookmarks, Button grid and Quick links entry whose scheme is not http(s), keeping the entry. No key needs encrypting, since all were stripped.
-   3. `await reloadOpenHomepages()`: `onOpen` runs on every view.
-   4. Flashes "Imported!".
+   2. `await replaceLayout(choice === 'all' ? safe : withoutActiveContent(safe))`. `withoutActiveContent` resets every active-content key to its factory default (`src/utils/importSanitizer.ts:201-219`), and empties the link of each Bookmarks, Button grid and Quick links entry whose scheme is not http(s), keeping the entry. No key needs encrypting, since all were stripped.
+   3. A saved layout reloads each view and shows "Imported!". If the write is blocked or fails, the button shows "Import failed". The prior layout is restored unless a newer edit already superseded it.
 
    A rejection is logged as `[Homepage Blocks] Import failed:` with only the error message (`src/modals/ConfirmImportModal.ts:47-52`).
 
 ```mermaid
 flowchart TD
   subgraph EX["Export"]
-    E1["structuredClone(plugin.layout)"] --> E2["delete preserved;<br/>delete apiKey, customCss<br/>(both arrays)"]
+    E1["structuredClone(plugin.layout)"] --> E2["delete preserved;<br/>delete apiKey, apiKeyProvider, customCss<br/>(both arrays)"]
     E2 --> E3["clipboard.writeText(JSON, 2-space)"]
   end
   subgraph IM["Import"]
     I1["clipboard.readText()"] -- "throws" --> IW["flash: Clipboard unavailable"]
     I1 --> I2["JSON.parse"]
     I2 -- "throws" --> IX["flash: Invalid JSON"]
-    I2 --> I3["validateLayout(parsed, onTopLevelCorruption)"]
-    I3 -- "corrupt" --> IY["flash: Not a layout"]
-    I3 --> I4["sanitizeImportedLayout()<br/>strip apiKey, customCss,<br/>undeclared / mistyped keys, preserved,<br/>clamp numbers to CONFIG_RANGES"]
+    I2 --> I3["Check block arrays, validateLayout and count skipped blocks"]
+    I3 -- "invalid shape" --> IY["flash: Not a layout"]
+    I3 --> I4["sanitizeImportedLayout()<br/>strip apiKey, apiKeyProvider, customCss,<br/>undeclared or mistyped keys and preserved data,<br/>clamp numbers to CONFIG_RANGES"]
     I4 --> I5["ConfirmImportModal<br/>summary, active content list"]
-    I5 -- "Import all" --> I6["finishEditSessions()<br/>saveLayout(safe)"]
-    I5 -- "Import without content" --> I8["finishEditSessions()<br/>saveLayout(withoutActiveContent(safe))"]
-    I6 --> I7["reloadOpenHomepages()"]
-    I8 --> I7
+    I5 -- "Import all" --> I6["finishEditSessions()<br/>replaceLayout(safe)"]
+    I5 -- "Import without content" --> I8["finishEditSessions()<br/>replaceLayout(withoutActiveContent(safe))"]
+    I6 --> Saved{"Saved?"}
+    I8 --> Saved
+    Saved -- "yes" --> I7["reloadOpenHomepages(), Imported!"]
+    Saved -- "no" --> Failed["Restore if still current, Import failed"]
   end
 ```
 
 Observed:
 
 - Import replaces the entire `LayoutConfig`, startup and display settings included. Block ids are kept, not re-minted.
-- `onBlocksDropped` is not passed, so invalid blocks, and blocks past the 100-block limit, are dropped without a report. So are blocks of an unknown type, which go to `preserved` and are deleted with it. A clipboard holding `null` or `{}` passes validation, and confirming loads the default layout.
+- Require at least one of `blocks` and `mobileBlocks` and an array for each supplied field. `validateLayout` reports the number of skipped invalid, conflicting or excess blocks. Unsupported types count as skipped too.
 - The sanitizer does not check array element contents (`src/utils/importSanitizer.ts:22`). Block-level fields are rebuilt by `validateBlocks`: it keeps `id`, `type`, `x`, `y`, `w`, `h`, `config`, `collapsed` only when it is `true`, and `_expandedH` only as a finite number `>= 1`, rounded. Any other top-level key is dropped (`src/validation.ts:312-328`).
 - Other settings-tab actions follow the same pattern: end open edit sessions (`finishEditSessions`, `src/settings/HomepageSettingTab.ts:60-64`), save, then `reloadOpenHomepages()`:
   - Responsive mode, Default columns, Mobile columns and the Compact layout toggle go through `applyLayoutChange(patch)` (`67-71`). Responsive mode then redraws the settings tab.
   - Reset to default layout and Copy to mobile also clear the blocks of a newer version kept for the half they replace (`dropPreserved`, `src/utils/layoutReset.ts:74-77`), which would otherwise come back at their old cells on the newer device. Both first open a `ConfirmActionModal` that names the layout replaced, with Cancel first and focused, so a stray Enter or Space dismisses it (M7, `src/modals/ConfirmActionModal.ts`). Their work runs on **Reset** or **Copy**.
   - Reset to default layout: `buildResetLayout(layout, getDefaultLayout(), isMobileActive())` (`361-377`, `src/utils/layoutReset.ts:53-67`). It resets only the half this device shows: on a phone in Separate mode the mobile half, with the default blocks fitted to the default mobile columns; everywhere else the desktop half (`DESKTOP_LAYOUT_FIELDS`). Every other field survives.
-  - Copy desktop layout to mobile: `fitBlocksToColumns(blocks, mobileColumns, newId)` gives every copy a new id, clamps `w`/`x` and packs the copies in reading order with greedy `packRows`, so no two blocks share a cell; `apiKey` is blanked (`283-300`, `src/utils/layoutReset.ts:36-40`).
+  - Copying the desktop layout to mobile runs `fitBlocksToColumns(blocks, mobileColumns, newId)`, then removes `apiKey` and `apiKeyProvider` from each copy. Blocks get new ids, clamped `w` and `x` values and positions in reading order without overlap.
 
   Their field-level semantics are in [data-model.md](data-model.md).
 
@@ -894,13 +883,13 @@ Observed:
 
 Obsidian calls `Plugin.onExternalSettingsChange()` when the plugin's `data.json` changes on disk from outside, typically when a sync client brings another device's layout. `HomepagePlugin` implements it (`src/main.ts:546-578`). Without it, the next save on this device wrote its stale in-memory layout over the newer file.
 
-1. `await this.savePromise`: a write still in flight on this device lands first; `saveSeq`, which every `saveLayout` call increments, is noted (`547-548`).
-2. `raw = await this.loadData()` (`549`).
+1. Increment `layoutSeq` before awaiting the save queue. Newer external events or local writes invalidate older reads. Check after each await through decryption.
+2. Read the file with `loadData()`. A rejection keeps the current layout and shows a Notice.
 3. **A deleted file** (`raw === null`) is ignored; the next save writes it again (`550`).
 4. **This device's own save** is ignored: `JSON.stringify(raw)` equals `lastWrittenJson`, which the save chain records after each write (`551`).
 5. `loadLayoutWithRecovery(raw, dataFilePath(), adapter)` validates the file as at load (§1) (`552`). Blocks of a type this version does not know stay in `preserved` and are written back by the next save, as at load. **A file with a problem** (unreadable, not a layout, blocks dropped) is backed up to `data.json.invalid[.<ms>]` like at load; the new `DataFileGuard` replaces the old one; a `console.warn` and a 12 s Notice say the current layout was kept; the in-memory layout is not replaced (`553-559`).
-6. **An open edit session** in any homepage view: a 10 s Notice says the layout changed on another device and that leaving edit mode keeps the layout shown here. Nothing is loaded; the session's Done or Discard then writes this device's layout (`560-564`).
-7. `decryptApiKeys(loaded.layout)` returns the decrypted copy (`565`). **A local save made meanwhile** (`saveSeq` changed) wins: it is written after the synced file, so adopting the file would leave memory and disk disagreeing, and nothing is loaded (`569`).
+6. Decrypt the file with `decryptApiKeys` and discard the result if `layoutSeq` changed.
+7. Check the views for an active edit session. If any view is editing, show a Notice and keep the local layout. Otherwise clear `lastWrittenJson` and adopt the new guard so a later restoration of a previous local save can be applied.
 8. Each view's queued position save is cancelled (`cancelPendingPersist`), since it was computed against the layout being replaced; the decrypted copy becomes `this.layout` directly, without a save. A key the device store cannot read right now gets the same 10 s Notice as at load, and unreadable keys are announced as at load (`566-571`).
 9. Every homepage view runs `reload(true)` in turn (`577`). `reload` ends no session here (none is open), sets `syncReload`, and `onOpen` calls `grid.holdDerivedPersist()` on the new grid (`src/HomepageView.ts:42-45`, `105-109`).
 
@@ -910,7 +899,7 @@ A Static Text editor open during the reload is saved by its `onunload`, unless t
 
 ```mermaid
 flowchart TD
-  A["onExternalSettingsChange()"] --> B["await savePromise<br/>raw = await loadData()"]
+  A["onExternalSettingsChange()"] --> B["Increment layoutSeq, await savePromise<br/>raw = await loadData()"]
   B --> C{"raw === null?"}
   C -- "yes" --> Z1["ignore"]
   C -- "no" --> D{"equals lastWrittenJson?"}
@@ -918,11 +907,11 @@ flowchart TD
   D -- "no" --> E["loadLayoutWithRecovery()"]
   E --> F{"problem?"}
   F -- "yes" --> G["back up file, dataGuard = guard,<br/>console.warn + Notice, keep layout"]
-  F -- "no" --> H{"a view is editing?"}
+  F -- "no" --> J["decryptApiKeys(loaded)"]
+  J --> L{"newer event or local save?"}
+  L -- "yes" --> Z3["ignore stale read"]
+  L -- "no" --> H{"a view is editing?"}
   H -- "yes" --> I["Notice, keep layout"]
-  H -- "no" --> J["decryptApiKeys(loaded)"]
-  J --> L{"local save meanwhile?"}
-  L -- "yes" --> Z3["ignore: the local write wins"]
-  L -- "no" --> M["cancel queued position saves<br/>layout = decrypted copy, key Notices"]
+  H -- "no" --> M["clear lastWrittenJson, cancel queued position saves<br/>layout = decrypted copy, key Notices"]
   M --> K["each view: reload(true)<br/>grid.holdDerivedPersist()"]
 ```

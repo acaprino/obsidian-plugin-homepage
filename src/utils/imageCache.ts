@@ -59,16 +59,11 @@ class ImageCacheStore {
     const inflight = this.pending.get(path);
     if (inflight) return inflight;
 
-    const work = this.generate(app, file, mtime);
-    this.pending.set(path, work);
-    try {
-      const entry = await work;
-      // Guard: if invalidate() or destroy() ran while we were generating,
-      // the pending entry was removed — don't store a stale result. The caller
-      // may still show it: it is revoked on release, or by destroy().
+    // Share the checked result so no caller receives an already-revoked URL.
+    const work: Promise<ImageCacheEntry> = this.generate(app, file, mtime).then(entry => {
       if (this.disposed || this.pending.get(path) !== work) {
-        if (entry.isBlob) this.orphans.add(entry.thumbUrl);
-        return entry;
+        this.drop(entry);
+        return { ...entry, thumbUrl: entry.fullUrl, isBlob: false };
       }
       // Re-read entries (not the pre-await `hit`) to avoid double-revoke races.
       const current = this.entries.get(path);
@@ -76,12 +71,14 @@ class ImageCacheStore {
       this.entries.set(path, entry);
       this.evict();
       return entry;
-    } finally {
+    }).finally(() => {
       // Only clear pending if it's still our work (not a newer request)
       if (this.pending.get(path) === work) {
         this.pending.delete(path);
       }
-    }
+    });
+    this.pending.set(path, work);
+    return work;
   }
 
   /** Get full-res URL (sync — uses cached value or falls back to the Obsidian API). */

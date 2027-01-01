@@ -90,10 +90,7 @@ export class QuotesListBlock extends BaseBlock {
       if (file.path.endsWith('.md')) trigger();
     }));
 
-    return this.loadAndRender(el).catch(e => {
-      console.error('[Homepage Blocks] QuotesListBlock failed to render:', e);
-      this.renderErrorHint(el, 'Couldn’t load quotes — check the console for details.');
-    });
+    return this.renderWithFallback(el, this.loadAndRender(el), 'Couldn’t load quotes — check the console for details.');
   }
 
   private async loadAndRender(el: HTMLElement): Promise<void> {
@@ -185,6 +182,7 @@ export class QuotesListBlock extends BaseBlock {
         const bodyEl = card.createDiv({ cls: 'insight-body' });
         renderFormatted(bodyEl, body);
       } catch (e) {
+        if (this.isStale(gen)) return;
         console.error('[Homepage Blocks] QuotesListBlock single mode failed to read file:', e);
         el.createDiv({ cls: 'insight-card' }).setText('Error reading file.');
       }
@@ -259,30 +257,27 @@ export class QuotesListBlock extends BaseBlock {
     const files = effectiveMax > 0 ? allFiles.slice(0, effectiveMax) : allFiles;
 
     for (const file of files) this.shownPaths.add(file.path);
-    // Read all files in parallel for better performance
-    const results = await Promise.allSettled(
-      files.map(async (file) => {
+    // Keep only the excerpt and display data while the other notes load.
+    const results = await this.mapRenderItems(gen, files, async file => {
+      try {
         const content = await this.app.vault.read(file);
+        if (this.isStale(gen)) return;
         const cache = this.app.metadataCache.getFileCache(file);
-        return { file, content, cache };
-      }),
-    );
+        return { file, ...noteQuote(content, cache), rawColor: cache?.frontmatter?.color as unknown };
+      } catch (e) {
+        if (!this.isStale(gen)) console.error('[Homepage Blocks] QuotesListBlock failed to read file:', e);
+      }
+    });
 
     if (this.isStale(gen)) return;
 
     for (const result of results) {
-      if (result.status === 'rejected') {
-        console.error('[Homepage Blocks] QuotesListBlock failed to read file:', result.reason);
-        continue;
-      }
-
-      const { file, content, cache } = result.value;
+      if (!result) continue;
+      const { file, text: body, author, rawColor } = result;
+      if (!body) continue;
       // Cap length before the regex test (unbounded regex; setProperty already
       // blocks CSS injection — this guards against a multi-MB tampered value).
-      const rawColor = cache?.frontmatter?.color as string ?? '';
       const color = typeof rawColor === 'string' ? rawColor.slice(0, 64) : '';
-      const { text: body, author } = noteQuote(content, cache);
-      if (!body) continue;
 
       const item = colsEl.createDiv({ cls: 'quote-item' });
       const quote = item.createEl('blockquote', { cls: 'quote-content' });

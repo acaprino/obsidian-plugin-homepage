@@ -30,9 +30,9 @@ function mount(tag: string, files: TFile[]) {
   const block = new RandomNoteBlock(app, instance, plugin);
   const el = document.body.createDiv({ cls: 'block-content' });
   block.load();
-  block.render(el);
+  const rendered = block.render(el);
   const fire = (event: string, ...args: unknown[]) => { for (const h of handlers[event] ?? []) h(...args); };
-  return { el, fire, reads: () => reads };
+  return { block, el, fire, rendered, reads: () => reads };
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 5));
@@ -52,6 +52,14 @@ describe('RandomNoteBlock auto-height (M33)', () => {
 });
 
 describe('RandomNoteBlock live updates (R9)', () => {
+  it('does not render a note if the read finishes after unload', async () => {
+    const { block, el, reads, rendered } = mount('#late', [note('Late.md')]);
+    expect(reads()).toBe(1);
+    block.unload();
+    await rendered;
+    expect(el.querySelector('.random-note-body')).toBeNull();
+  });
+
   it('re-renders when the note it shows loses the tag', async () => {
     const alpha = note('Alpha.md');
     const { fire, reads } = mount('#r9', [alpha]);

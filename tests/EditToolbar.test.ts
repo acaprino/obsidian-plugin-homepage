@@ -106,7 +106,7 @@ describe('EditToolbar Discard', () => {
     const plugin: IHomepagePlugin = {
       app: {} as App,
       layout: { ...getDefaultLayout(), blocks },
-      saveLayout: async (l) => { plugin.layout = l; },
+      saveLayout: async (l) => { plugin.layout = l; return 'saved'; },
       saveActiveBlocks: async (b) => { plugin.layout = { ...plugin.layout, blocks: b }; },
       updateBlockConfig: async () => {},
       isMobileActive: () => false,
@@ -171,7 +171,7 @@ describe('EditToolbar edit sessions across homepage views (N22)', () => {
     } as unknown as GridLayout;
     const plugin = {
       layout: getDefaultLayout(),
-      saveLayout: async () => {},
+      saveLayout: async () => 'saved',
       isMobileActive: () => false,
       activeColumns: () => 3,
       activeBlocks: () => [],
@@ -258,7 +258,7 @@ describe('EditToolbar Discard and Done with a real grid (M119)', () => {
     const plugin: IHomepagePlugin = {
       app: {} as App,
       layout: { ...getDefaultLayout(), blocks, columns: 3 },
-      saveLayout: async (l) => { plugin.layout = l; writes.push(structuredClone(l.blocks)); },
+      saveLayout: async (l) => { plugin.layout = l; writes.push(structuredClone(l.blocks)); return 'saved'; },
       saveActiveBlocks: async (b) => { plugin.layout = { ...plugin.layout, blocks: b }; },
       updateBlockConfig: async () => {},
       isMobileActive: () => false,

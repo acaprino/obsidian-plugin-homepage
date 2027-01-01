@@ -35,7 +35,7 @@ Where each block is defined:
 | `html` | HTML block | `HtmlBlock` | 1×3 | no | none |
 | `video-embed` | Video embed | `VideoEmbedBlock` | 2×4 | no | none |
 | `bookmarks` | Bookmarks | `BookmarkBlock` | 2×3 | no | none |
-| `recent-files` | Recent files | `RecentFilesBlock` | 1×4 | no | vault `modify` of `.md`; `create` / `delete` / `rename` of any file (500 ms); relative times rewritten every 60 s |
+| `recent-files` | Recent files | `RecentFilesBlock` | 1×4 | no | Immediate timestamp update for the first file. Other eligible edits and vault `create` / `delete` / `rename` events trigger a refresh after 500 ms. Relative times refresh every 60 s. |
 | `pomodoro` | Pomodoro timer | `PomodoroBlock` | 1×4 | no | 1 s display timer; the phase runs on the wall clock |
 | `spacer` | Spacer | `SpacerBlock` | 1×2 | no | none |
 | `random-note` | Random note | `RandomNoteBlock` | 1×4 | always | `metadataCache` `changed` when the tag matches or the note is the one shown (500 ms); vault `delete` / `rename` of `.md` (2000 ms); a day change (`onDayChange`) |
@@ -99,7 +99,7 @@ flowchart TD
 - **Rendering target.** The `el` passed to `render` is `.block-content`. The header goes into `.block-header-zone`, which sits outside it (`src/grid/BlockWrapper.ts:38-49`).
 - **Wrapper.** The wrapper carries the classes `homepage-block-wrapper hp-block-<type>` and the shared styling from `applyBlockStyling` (`:22-31`).
 - **Skeleton.** The skeleton overlay is created only on the initial render (`src/GridLayout.ts:608`). It goes when an async render settles, and at the latest after 300 ms (`SKELETON_MAX_MS`, `:24`, `:612`): an Embedded Note used to keep it up while it waited for every remote image in the note (M77). The auto-height measurement still waits for the whole render.
-- **Error handling inside blocks.** Several blocks catch their own render failure and call `renderErrorHint`, which draws a `.block-empty-hint.block-error-hint` (`src/blocks/BaseBlock.ts:105-110`). These are `quotes-list`, `image-gallery`, `embedded-note`, `static-text` and `random-note`. For them, GridLayout's fallback text shows only when something escapes that handler. A live re-render that fails shows an error hint for every block (see [Live updates](#live-updates)).
+- **Error handling inside blocks.** Quotes, Image gallery, Embedded note, Static text and Random note use `BaseBlock.renderWithFallback` to display a `.block-empty-hint.block-error-hint` for a failed render. The helper ignores a failure if another render has started or the block has unloaded. GridLayout handles uncaught errors. See [Live updates](#live-updates) for scheduled refreshes.
 - **Teardown.** Every render (a settings save, a column change, an added, duplicated or moved block, an edit-mode toggle, a view reload) unloads all block instances (`src/GridLayout.ts:397-400`). Anything not in config or in a module-level store is lost.
   - `GridLayout.rerender()` does nothing while any block's `hasUnsavedInlineState()` returns true (`:376-385`).
   - Entering or leaving edit mode (`:269`) and adding a block (`:371`) render directly and skip that guard.
@@ -180,15 +180,15 @@ The mechanism is detailed in [api/grid.md](api/grid.md).
 
 ### Live updates
 
-`onDayChange(fn)` (`src/blocks/BaseBlock.ts:235-243`) runs `fn` when the local calendar day (`dailyEpochDay`) changes while the block stays mounted, checked every 60 s through `registerInterval` (M83). Quotes and Random note use it to re-pick a daily note at midnight.
+`onDayChange(fn)` (`src/blocks/BaseBlock.ts:256-264`) runs `fn` when the local calendar day (`dailyEpochDay`) changes while the block stays mounted, checked every 60 s through `registerInterval` (M83). Quotes and Random note use it to re-pick a daily note at midnight.
 
-`scheduleRender(delayMs, fn)` (`src/blocks/BaseBlock.ts:146-170`):
+`scheduleRender(delayMs, fn)` lives in `src/blocks/BaseBlock.ts:161-191`.
 - **One timer per block.** A new call replaces the pending one, so a block with two delays (random-note) waits the delay of the latest call.
 - **Detached blocks.** It skips the run when `containerEl` is no longer connected.
-- **Afterwards.** Once `fn` finishes, it requests auto-height.
-- **Errors.** A synchronous throw and an async rejection are both caught. Each is logged as `[Homepage Blocks] <Class> re-render failed:`, and `renderErrorHint` replaces the content with "Couldn’t refresh this block — check the console for details." (`:151-167`). Re-render functions empty the element first, so without the hint the card would stay blank.
+- **Afterwards.** A successful refresh requests auto-height only while its generation is current.
+- **Errors.** For the current render, a synchronous throw or rejected promise logs `[Homepage Blocks] <Class> re-render failed:` and shows “Couldn’t refresh this block — check the console for details.”
 
-Listeners exist only while the block is mounted in view mode on an open homepage.
+`BaseBlock.onunload()` invalidates the current render, clears its DOM references and stops the timer and observers. A new generation also makes older results stale. `mapRenderItems` starts at most six tasks at a time per render and stops taking work from the queue when its generation becomes stale. Operations already underway may finish. The block checks its generation before using the results.
 
 ---
 
@@ -386,12 +386,13 @@ The default layout's "Daily insight" block sets `maxItems: 1`, so it shows one n
 - **Note text.** Both modes read the note through one extractor, `noteBlocks` in `src/utils/noteContent.ts` (M44), which keeps the text as Obsidian shows it (see [Helpers](#helpers-used-by-blocks)).
 - **Single-mode title.** `parseNoteInsight` takes the title from a heading only when the note starts with one; otherwise the block shows the basename (M89). The body is every paragraph, joined, with no cap.
 - **Formatting.** Inline formatting covers only `**bold**` and `#hashtag`, via `renderFormatted` (`:30-45`). Other Markdown is shown as raw text.
-- **List body.** The body of each tagged note in list mode is `noteQuote(content, cache)` (`:284`; `src/utils/noteContent.ts:113-119`, M88): the note's first paragraph in full, joined by spaces and cut to 280 characters with an ellipsis (`…`) when longer. When the paragraph has more than one line and its last one starts with `—`, `–` or `--`, that line is shown apart as `div.quote-author` ("— Author", `:290`; `styles.css` `.quote-author`).
+- **Tagged lists.** `mapRenderItems` reads up to six notes at once, including when `maxItems` is 0. Each task extracts the quote and display data as soon as its read completes. The list preserves input order and skips unreadable files, logging their errors for the current render (`:259-277`).
+- **List body.** `noteQuote(content, cache)` joins the first paragraph with spaces and caps it at 280 characters, with an ellipsis for longer text. In a multiline paragraph, a final line starting with `—`, `–` or `--` appears separately as `div.quote-author` (“— Author”, M88).
 - **Colour.** A frontmatter `color` value is capped at 64 characters. If it matches `COLOR_RE` (`:13`), it becomes `--hp-quote-color` and the class `quote-colored` is added.
 - **Columns.** A `ResizeObserver` sets `--hp-column-count = max(1, min(columns, floor(width / 200)))`. It is skipped for the centered style (`:220-232`). Its one cleanup is registered in `render`, not in `loadAndRender`, which runs again on every live update.
 - **Shown notes.** Each render records the paths of the notes it shows in `shownPaths` (`:101`, `:176`, `:261`).
 - **No tagged notes.** List mode shows the hint `No notes tagged #x.` instead of an empty card (`:251-258`, M87).
-- **Errors.** A render failure shows `renderErrorHint` with "Couldn’t load quotes — check the console for details." (`:93-96`).
+- **Errors.** An unreadable single note shows “Error reading file.” A failed render shows “Couldn’t load quotes — check the console for details.” The block ignores stale results and errors.
 
 **Live updates** (`:76-91`)
 - They apply only when `source !== 'text'` and `tag` is set.
@@ -450,25 +451,25 @@ Source: `src/blocks/ImageGalleryBlock.ts`. It shows images and videos found recu
 - **Items.** Each item is `div.gallery-item` with `role=button` and `tabindex=0`. A click, Enter or Space opens the lightbox at that index.
 - **Images.**
   - A synchronous `imageCache.getCached(path, mtime)` hit sets `src` immediately.
-  - A miss adds a shimmer class (`gallery-item--loading`) and queues thumbnail generation. The queue runs through a pool of 6 (`THUMB_CONCURRENCY`, `:223`).
-  - Each thumbnail URL shown goes through `showThumb`, which calls `imageCache.retain(url)` (`:235-239`). The next render and `onunload` release them all (`releaseThumbs`, `:241-244`, `:250`, `:301`), so the cache revokes a blob URL only once no gallery shows it.
+  - On a miss, the item shows a shimmer (`gallery-item--loading`). `BaseBlock.mapRenderItems` runs up to six thumbnail tasks per render. A new render or unload stops the queue. An old task that finishes later skips `showThumb` (`:418-428`).
+  - `showThumb` calls `imageCache.retain(url)` for each displayed thumbnail. The next render and `onunload` call `releaseThumbs()` to release those references. See [imageCache](#helpers-used-by-blocks) for URL lifetime.
   - `loading="lazy"` is set only in fixed mode, from index `columns` onward (`:405`).
 - **Videos.**
   - A muted, looping `<video preload=metadata>` using the full-resolution URL.
   - It seeks to 0.1 s on metadata so the first frame shows.
   - It plays on hover unless a lightbox is open.
-- **Waiting** (`:454-463`, M42). In auto mode, `render` resolves after every cached image has loaded, every video has its metadata, and every thumbnail has been generated; each image wait ends after at most 8 s (`IMAGE_WAIT_MS`, `waitForImage`, `:191-203`), so a host that never answers cannot hold the render. Only then does it start `observeWidthForAutoHeight`. A fixed-height gallery is not measured, so it waits for no image load and no video metadata (`settle`, `:384`; `:439`), only for the thumbnail generation pool.
+- **Waiting** (M42). An auto-height gallery waits for thumbnail generation, image loads and video metadata before it starts `observeWidthForAutoHeight`. Each `waitForImage` times out after 8 s. The video metadata wait ends on `loadedmetadata` or `error` and has no timeout. A fixed-height gallery waits only for the thumbnail tasks.
 - **Messages:**
   - No folder: hint "No folder selected. Pick an image folder in settings to display a gallery."
   - Missing folder: `Folder "<x>" not found.`
   - A folder with no media renders an empty gallery with no hint.
-- **Errors.** A render failure shows `renderErrorHint` with "Couldn’t load this gallery — check the console for details." (`:283-286`).
+- **Errors.** Only a current render can show “Couldn’t load this gallery — check the console for details.”
 
 **Lightbox** (module level, `:18-188`)
 - **Singleton.** `activeLightbox` is one module-level singleton, so only one lightbox exists across all gallery blocks. `abortActiveLightbox()` removes it; plugin unload calls it.
-- **Ownership.** `myLightboxAc` records which instance opened the lightbox. An instance's unload closes the lightbox only if it owns it (`:246-256`).
+- **Ownership.** `myLightboxAc` records which block opened the lightbox. A block closes its own lightbox on unload (`:222-230`).
 - **Structure.**
-  - The overlay is `activeDocument.body > div.gallery-lightbox`, so it is safe in popout windows. It has `role=dialog`, `aria-modal=true` and `aria-label="Image viewer"`. CSS gives it `z-index: 99999`.
+  - `openMediaLightbox(items, index, opener)` receives the `.gallery-item` wrapper as `opener`. It appends the overlay to `opener.doc.body` and listens for keys on that document, including in popout windows. The overlay has `role=dialog`, `aria-modal=true`, `aria-label="Image viewer"` and `z-index: 99999`.
   - A labelled Close button (`button.gallery-lightbox-close`, `aria-label="Close"`, an `x` icon, top right) closes it (`:56-57`, M113).
   - Prev and Next buttons and an "i / n" counter are hidden when there is a single item.
   - The media element is an `img` or a `video` with controls and an autoplay attempt.
@@ -476,7 +477,7 @@ Source: `src/blocks/ImageGalleryBlock.ts`. It shows images and videos found recu
   - Esc closes; the arrow keys navigate, except while a video has the focus, where they stay with the video's own seeking (`:144-146`); Tab cycles, in visual order, through Close, Prev, the video when one is shown, and Next (`focusables`, `:112-116`, M113).
   - Keys are ignored while focus is in an input or contenteditable element, and while any `.modal-container` exists.
 - **Touch.** A swipe counts when `|dx| > 50` and `|dx| > 1.5·|dy|`.
-- **Closing and focus.** Clicking the backdrop closes the lightbox, except within 300 ms after a swipe. On close, focus returns to the thumbnail that opened it.
+- **Closing and focus.** A backdrop click closes the lightbox except within 300 ms of a swipe. On normal close the original wrapper regains focus if it is still connected, even if a different media item is now visible.
 
 **Live updates** (`:243-258`)
 - They apply to media files whose path starts with `folder + '/'`.
@@ -517,7 +518,7 @@ Source: `src/blocks/EmbeddedNoteBlock.ts`. It renders one vault file as Markdown
   - No path: hint "No note selected. Choose a file path in settings to embed it here."
   - Path is not a `TFile`: plain text `File not found: <path>`.
 - **Content element.** `.embedded-note-content.markdown-rendered` (`:90`): the `markdown-rendered` class styles tables, code, blockquotes and images as reading view does (M92). It gets `role=region`, `tabindex=0` and an aria-label in scroll mode, and the auto-height marker plus `observeSizeForAutoHeight` in grow mode (`:90-97`).
-- **Markdown.** `vault.read`, then a staleness check, then `MarkdownRenderer.render(app, content, contentEl, file.path, this)`. On failure it shows "Error rendering file." (`:99-107`). `BaseBlock.openLinksOnClick(contentEl, file.path)` makes the note's `[[links]]` open on click, resolved from the note's path as reading view resolves them.
+- **Markdown.** After `vault.read`, the block checks its generation before it calls `MarkdownRenderer.render(app, content, contentEl, file.path, this)`. Only a current read or render failure shows “Error rendering file.” `BaseBlock.openLinksOnClick(contentEl, file.path)` resolves `[[links]]` relative to the note.
 - `render` returns the promise, so GridLayout measures height after the Markdown has rendered.
 
 **Rename tracking** (`HomepagePlugin.followRename`, `src/main.ts:503-519`)
@@ -556,17 +557,14 @@ Source: `src/blocks/StaticTextBlock.ts`. It shows Markdown text stored in the bl
 - It adds a pencil button `.static-text-edit-btn` with aria-label "Edit content". CSS shows it at `opacity: 0` until hover or keyboard focus (`:focus-visible`), and at 0.6 on mobile (`styles.css:2132-2168`).
 - The content goes into `.static-text-content.markdown-rendered` (`:72`), so tables, code, blockquotes and images are styled as in reading view (M92), via `MarkdownRenderer.render(app, content, contentEl, '', this)`. The source path is `''`. `BaseBlock.openLinksOnClick(contentEl, '')` makes its `[[links]]` open on click, since the static render wires no link handling.
 - With no content, the block shows a hint: "No content yet. Click the pencil icon to add text."
-- `render` returns the `renderContent` promise (`:37-43`, M34), so GridLayout measures after the Markdown has rendered. Its failures, at mount and after an inline Save or Cancel, go through `showRenderFailure`, which logs them and shows `renderErrorHint` "Couldn’t render this content." (`:45-48`, `:140`, `:146`).
+- `render` returns a promise so GridLayout can measure the rendered Markdown (M34). At mount and after Save or Cancel, `renderWithFallback` shows “Couldn’t render this content.” only if that render is still current.
 
 **Inline edit** (`enterInlineEdit`, `:90-162`)
 1. The rendered content and the pencil are hidden (`hp-hidden`). A `.static-text-inline-editor` is added with a textarea named "Text content" (`:107`, M112) seeded from `liveConfig().content`, plus Save and Cancel buttons.
 2. `hasUnsavedInlineState()` returns true from now until the save lands. This holds off external rerenders.
-3. **Save** (button or Ctrl/Cmd+Enter):
-   - locks the textarea and both buttons;
-   - awaits `plugin.updateBlockConfig(id, { content })`;
-   - clears the flag;
-   - re-renders from `liveConfig()`;
-   - calls `requestAutoHeight()` (`:125-141`).
+3. **Save** (button or Ctrl/Cmd+Enter) locks the textarea and buttons until `plugin.updateBlockConfig(id, { content })` settles. It then clears the unsaved flag.
+   - On success the block renders from `liveConfig()` and requests auto-height if the original container is still mounted. A pending save can finish after unload without redrawing the block.
+   - A rejected save logs the error and shows “Couldn’t save this content.” if the original container is still mounted.
 4. **Cancel** (button or Esc) clears the flag and re-renders (`:143-147`).
 5. Entering edit mode and adding a block render the grid directly (`src/GridLayout.ts:269`, `:371`), and a reload or a closed tab destroys the grid too. `onunload` then saves an open draft through `saveActiveBlocks` (synchronously in memory), unless the text is unchanged or the stored text was replaced meanwhile, e.g. by Reset or Import (`:15-35`). Cancel drops the draft first, so a cancelled edit is not saved.
 
@@ -704,13 +702,11 @@ Source: `src/blocks/RecentFilesBlock.ts`. It lists Markdown files by modificatio
 - With no files, the block shows a hint: "No recent files found."
 
 **Live updates** (`:27-52`, 500 ms)
-- `modify` triggers unless:
-  - the file is not `.md`;
-  - the file is in an excluded folder;
-  - the file is already at the top (`topPath`).
+- `modify` schedules a refresh for a Markdown file outside the excluded folders, with one exception.
+- If the edited file is already first (`topPath`), the block updates its stored `mtime` and visible timestamp immediately without rescanning or sorting the vault.
 - `create`, `delete` and `rename` of **any** file always trigger.
-- Each run sorts the whole vault again.
-- The relative times drawn (`timeLabels`) are rewritten every 60 s with `moment(mtime).fromNow()`, without a re-render (`:46-48`, M84).
+- A scheduled refresh sorts the eligible Markdown files by modification time.
+- Every 60 s the block refreshes the displayed relative times from `timeLabels` with `moment(mtime).fromNow()` (M84).
 
 **Auto-height:** none. **Network:** none.
 
@@ -834,7 +830,7 @@ Source: `src/blocks/RandomNoteBlock.ts`. It shows a card for one random or daily
   - The `@container (max-height: 160px)` query hides the cover and the preview (`styles.css:1580-1587`). `.block-content.random-note-block` is the size container (`styles.css:1498-1500`).
 - **Card.** Cover, title, preview and footer go into `div.random-note-body`, the flex column inside `.block-content` (`:132`, `styles.css:1502-1506`).
 - **Title and footer.** The title is a `button.random-note-title`. The footer holds the filename, as plain text, and an "Open" button. The title and the "Open" button both open the file itself (`openFile`, `:175`, `:186`), in a new tab with Ctrl/Cmd or a middle click (M21, M65).
-- **Auto-height wiring.** `render` returns `void` (`:55-58`). GridLayout therefore measures immediately, and the block calls `requestAutoHeight()` itself when it finishes (`:188`).
+- **Auto-height wiring.** `render` returns a promise so GridLayout measures after the preview is ready. The block also requests auto-height when it finishes drawing its card. A stale read or error leaves the card untouched.
 
 **Live updates** (`:34-53`)
 - `metadataCache` `changed` triggers after 500 ms when the tag is set and either the file's **new** cache has it or the file is the note shown (`shownPath`). A shown note that loses the tag is therefore replaced (`:42`).
@@ -867,7 +863,8 @@ Source: `src/blocks/VoiceDictationBlock.ts`. It records audio, sends it to OpenA
 | `folder` | string | `''` | Destination folder. `''` means the vault root. Rewritten when the folder is renamed |
 | `triggerMode` | `'tap'` \| `'push'` | `'tap'` | `push`: record while the button is held. Any other value acts as tap |
 | `provider` | `'whisper'` \| `'gemini'` | `'whisper'` | Transcription service |
-| `apiKey` | string | `''` | Plaintext in memory when this device can decrypt it; a key it cannot decrypt stays ciphertext. Ciphertext (`enc:v1:…`) at rest, with two exceptions when encryption fails and there is no earlier ciphertext to keep: a transient failure writes `''` for that save, and a platform without WebCrypto writes the plaintext. See [data-model.md](data-model.md) |
+| `apiKey` | string | `''` | Readable in memory on the device that owns the key. Saving writes ciphertext or an empty field. See [data-model.md](data-model.md) |
+| `apiKeyProvider` | `'whisper'` \| `'gemini'` | absent | The service that owns the key. Older keys use the configured provider until a switch. |
 | `model` | string | `''` | `effectiveModel(provider, model)` (`src/utils/voiceProviders.ts:30-32`): blank, or a retired Gemini 2.0 id (`gemini-2.0-flash`, `-001`, `-lite`, `-lite-001`), means the provider default, `gpt-transcribe` or `gemini-3.8-flash` (`DEFAULT_MODELS`, `:21-24`, M15). Any other id is used as stored, so a model released after this version can be typed. For both providers the name must match `^[a-zA-Z0-9._-]+$` (`MODEL_NAME_RE`, `:61`), or the transcription is refused |
 | `language` | string | `''` | Used only when it matches `^[a-z]{2,3}(-[A-Z]{2})?$` (`LANGUAGE_RE`, `:63`): Whisper sends it as a form field, Gemini adds a hint to its prompt. Any other value is left out |
 | `noteTemplate` | string | `''` | Empty: the note is the transcript. Otherwise see **Saving** below |
@@ -887,7 +884,8 @@ stateDiagram-v2
   starting --> idle: consent refused or just given in push mode, push released, mic or recorder error, unload
   recording --> transcribing: tap again, release, or the size limit reached
   transcribing --> saved: note created
-  transcribing --> idle: no audio, a failure (the recording is kept as audio and a note), or a save error
+  recording --> [*]: unload before Stop cancels capture
+  transcribing --> idle: no audio or recovery completed
   saved --> idle: after 1500 ms
 ```
 
@@ -895,7 +893,7 @@ stateDiagram-v2
 - The default header title is `'Voice notes'`.
 - The block shows a `.voice-status` line (`role=status`, `aria-live=polite`), a mic button, an elapsed `m:ss` timer and a "Saved" flash. The state is stored in `el.dataset.voiceState`. The status labels are "Tap to record", "Starting…", "Recording…" and "Transcribing…" (`:280-287`).
 - **The mic is disabled** (`voice-mic--unavailable`) when:
-  - there is no key: status "Add an API key in block settings" (`:184-191`). It is a status line, not a Notice, because `render` runs at every open, settings save and edit-mode exit;
+  - a missing key or a key for another provider shows "Add an API key in block settings". The status line avoids repeated Notices while the block renders.
   - the key is still ciphertext: status "API key unavailable on this device";
   - there is no `MediaRecorder` or `getUserMedia`: status "Not available on this platform".
 - **Trigger wiring** (`:209-252`).
@@ -905,7 +903,7 @@ stateDiagram-v2
 - In view mode, `.block-content` is absolutely positioned over the card (`styles.css:3656-3661`).
 
 **Recording** (`startRecording`, `:410-523`)
-1. It runs only from `idle` (`:412`). It checks the key again: a missing or encrypted key shows "API key required — configure it in block settings" and is never sent (`:415-418`).
+1. From `idle`, `startRecording` snapshots the chosen provider, key and recording settings. It checks the key again and stops before opening the microphone if the key is missing, encrypted or belongs to the other provider.
 2. It claims the start: `recordingGen` is incremented and the state becomes `starting` (`:423-424`). A push release, an unload or a re-render increments `recordingGen` again, which cancels the start at its next check.
 3. Consent: if `hasConsent(app, provider)` is false, `VoiceConsentModal` asks, and on confirm `hp-voice-consent[provider] = true` is stored through `app.saveLocalStorage` (per vault, per device, per provider; `:18-53`, `:428-438`). Closing the modal counts as refusal.
    - Tap mode goes on to record after a confirm.
@@ -915,7 +913,7 @@ stateDiagram-v2
 6. The MIME type is the first supported of `audio/webm;codecs=opus`, `audio/webm`, `audio/mp4`, `audio/aac` and `audio/ogg`, with any `;codecs=` parameter dropped, so `audio/webm;codecs=opus` records as `audio/webm` (`:469-474`).
 7. **Size limit** (M19). The recorder starts with a 1 s timeslice (`recorder.start(1000)`, `:517`), so data arrives every second and is counted. At the stop size, 23,000,000 bytes for OpenAI or 13,000,000 for Gemini (`PROVIDER_STOP_BYTES`, `src/utils/voiceProviders.ts:49-52`), the Notice "Recording stopped near the <n> MB limit of the transcription service." appears and the recording stops and is transcribed (`:493-504`). The stop size sits below the send limit, `PROVIDER_MAX_BYTES` (`:39-42`): 25,000,000 bytes for OpenAI, whose uploads stop at 25 MB, and 14,500,000 for Gemini, whose inline request stops at 20 MB, base64 adding a third. The gap leaves room for the last chunk the recorder delivers after the stop, so an auto-stopped recording can still be sent. A blob above the send limit is not sent (`RecordingTooLargeError`, `:577`).
 8. Creating or starting the `MediaRecorder` can throw. `abandonStart` then logs the message, stops the stream, shows "Recording could not start on this device" and returns to `idle` (`:526-533`).
-9. The generation number also discards stale `onstop` callbacks (`:506-514`) and results that arrive after a re-render or unload (`:600`).
+9. Closing a block before Stop cancels recording and detaches the recorder callbacks. Stop hands off the recorder so its final audio events and the transcription can finish after a reload or a closed tab. The generation number guards updates to the current view.
 
 - **Timers.** The elapsed timer and the "Saved" flash each keep one `window` timer handle, replaced on reuse and cleared on unload (`:304-335`).
 
@@ -926,9 +924,9 @@ stateDiagram-v2
   - The model is `effectiveModel('gemini', model)` and must match `MODEL_NAME_RE`.
   - The request is `POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent` with `x-goog-api-key`.
   - The body holds a text part ("Transcribe this audio exactly…") and the audio as base64 `inlineData`.
-- **Errors.** HTTP 403 or 404 means the provider refused the model for this key (`ModelUnavailableError`, `:656`, `:710`). Any other non-200 status throws `<Provider> API error <status>`, without the response body. An answer with no text is an `EmptyTranscriptError` (`:664`, `:720`, M63): "no speech recognised", or for Gemini the reason it gave, `blocked: <blockReason>` or `stopped: <finishReason>` (`geminiEmptyReason`, `src/utils/voiceProviders.ts:60-67`). The log line carries only the error message.
+- **Errors.** HTTP 403 or 404 means the provider refused the model for this key (`ModelUnavailableError`, `:656`, `:710`). Any other non-200 status throws `<Provider> API error <status>`, without the response body. An answer with no text is an `EmptyTranscriptError` (`:664`, `:720`, M63): "no speech recognised", or for Gemini the reason it gave, `blocked: <blockReason>` or `stopped: <finishReason>` (`geminiEmptyReason`, `src/utils/voiceProviders.ts:60-67`). The log records only the error name.
 - **Failure messages** (`failureMessage`, `:106-114`): "Transcription timed out.", "The transcription model “<id>” is not available to this API key. Pick another model in block settings.", "No transcript (<reason>).", "The recording is larger than the transcription service accepts." or "Transcription failed.".
-- **A failed recording is kept** (M19, M63; `saveFailedRecording`, `:353-371`). The audio is written as `YYYY-MM-DD HH-mm-ss.<webm|mp4|ogg|aac>` where Obsidian keeps attachments for the note (`fileManager.getAvailablePathForAttachment`; beside the note when the host lacks it), and the note of the same stamp, in the destination folder, holds the failure message and embeds the audio (`![[<file>]]`). A refused destination folder (`..`) puts that note in the vault root, so the recording is still kept. The Notice, shown for 10 s, adds "The recording was saved as <file>." (`:581-595`). The recording is kept even when the block was closed, reloaded or re-rendered during the request; only the return to `idle` needs the same generation and a connected element. When that save fails too, the Notice gives the reason alone. Before, the audio was lost.
+- **Recovery** (`saveFailedRecording`). On a failed transcription, the plugin tries to save `YYYY-MM-DD HH-mm-ss.<webm|mp4|ogg|aac>` in the attachment directory for the note (`fileManager.getAvailablePathForAttachment`, or beside the note if the host lacks that method). The note explains the failure and embeds the audio. If the destination folder cannot be resolved, the plugin tries the vault root. A 10 s Notice lists the paths saved or reports a failed recovery.
 
 **Saving** (`saveNote`, `:338-345`)
 - **Folder** (`resolveFolder`, `:383-409`).
@@ -941,7 +939,7 @@ stateDiagram-v2
   - A template without `{{transcript}}`: the template, a blank line, then the transcript.
   - Otherwise every `{{transcript}}` is filled in, but only if each one sits in plain text (`inPlainText`, `:58-68`): the Markdown block that holds it, i.e. the text since the last blank line, contains no `<`, no `](`, no `]:` and no `url(`, and it is not inside an open `<style>` or `<svg>` element. In such places the transcript would land in a URL that is fetched when the note opens.
   - A template that fails the rule is ignored for that note, which then holds the transcript alone, and the Notice "Note template ignored: {{transcript}} sits inside a link or an HTML tag." appears (`src/blocks/VoiceDictationBlock.ts:609`).
-- **Other save failures** show "Failed to save note".
+- **If writing the transcript fails**, the plugin tries to create a note at the vault root with the transcript and a link to the audio. If only one write succeeds, the Notice identifies the file that survived.
 
 **Live updates:** none. **Auto-height:** none.
 
@@ -952,7 +950,7 @@ stateDiagram-v2
 - Trigger mode.
 - Transcription provider.
 - Upload consent: shown only when this device has consented for the selected provider. "Forget" stores `false` for that provider and re-renders the panel (`forgetConsent`, `:47-53`, `:779-784`). The next recording asks again. The consent dialog says that consent can be withdrawn here.
-- API key: a password field. A key from another device shows as empty with the placeholder "Stored key unreadable on this device"; leaving it empty keeps that key. That key is captured once, when the settings open (`:729`), so typing, a provider switch (which re-renders the panel) and then clearing the field still keep it (M56).
+- The password field shows only a readable key for the selected provider. Switching providers keeps the previous key bound to its original service until you replace it. A key from another device appears as "Stored key unreadable on this device" for that service. Clearing a replacement restores that device’s original ciphertext and provider (M56).
 - Model: a dropdown of the provider's models plus "Custom…". Custom shows a "Custom model" text field ("A model ID the provider offers, for example one released after this plugin version.", with the default as placeholder), which stores the trimmed id only when it is empty or matches `MODEL_NAME_RE` (`:800-830`, M15). A stored id that is not in the list opens as Custom.
 - Language.
 - Note template: a 4-row textarea.
@@ -960,12 +958,13 @@ stateDiagram-v2
 **Key handling outside the block**
 - Keys are encrypted on save and decrypted on load (`src/utils/apiKeyLayout.ts`). An unchanged key is written again with the ciphertext this device already holds for it, so a save does not change `data.json` through a fresh IV (M57).
 - At load, one Notice reports keys this device cannot decrypt. It counts only the block array this device renders, and reports each block once while its key stays unreadable (`unreadableKeyNotice` in `src/utils/apiKeyLayout.ts`).
-- Export and import strip `apiKey` (`src/settings/HomepageSettingTab.ts`; `src/utils/importSanitizer.ts:11`).
-- Copy-to-mobile blanks the key (`src/settings/HomepageSettingTab.ts`).
+- Export and import strip both `apiKey` and `apiKeyProvider`. Copying to mobile also removes both fields.
+- If encryption fails, the new key stays in memory until a later save succeeds. The layout retains any previous ciphertext and its provider. After a restart, only the previously saved key is available.
 - An import lists a non-empty `noteTemplate` and `folder` among the active content in its confirmation, and "Import without content" resets them to their defaults (`ACTIVE_CONTENT_KEYS`, `src/utils/importSanitizer.ts`).
 
 **Limits**
-- **Discarded results.** An unload during transcription discards a successful transcript after the upload (a failed one is still kept as audio). Unload happens on a re-render, on entering edit mode or on closing the tab.
+- **Application shutdown.** Closing the homepage after Stop lets the request finish while Obsidian is running. Exiting Obsidian can still interrupt transcription or recovery.
+- **Older clients.** Update all synced devices before switching providers. Older versions ignore `apiKeyProvider` and can send a key to the wrong service.
 - **Abandoned requests.** A timed-out request keeps running in the background; its answer is ignored.
 - **Duration.** Recording time is not capped; only the size is.
 - **Status label.** The idle label says "Tap to record" in push mode too.
@@ -984,7 +983,8 @@ Source: `src/blocks/VaultSearchBlock.ts`. It shows a search field that matches M
 - **Dropdown placement.** The dropdown is appended to `el.doc.body` and is `position: fixed`. It is placed through `--hp-search-dropdown-top`, `-left` and `-width` and removed on unload.
 - **Search** (`search`, `:138-165`, debounced 150 ms). A case-insensitive substring match on `basename` over `getMarkdownFiles()`. Results are ranked by match position, then by name, top 10. Paths and file contents are not searched.
 - **Keys.** ArrowUp and ArrowDown wrap around the list. Enter opens the selected result, or the first one, and flushes a pending search first; Ctrl/Cmd+Enter opens it in a new tab. Esc closes the dropdown, clears the input and blurs it.
-- **Result rows.** A click or a middle click on a row opens the file itself (`openFile`, through `openResult`, `:229-233`), in a new tab with Ctrl/Cmd or a middle click (M21, M65). The row's `mousedown` only calls `preventDefault`, so the field keeps the focus and its blur does not close the list before the click lands. Rows have no `touchstart` handler, so a touch that starts a scroll of the list opens nothing (`:188-196`). Blur closes the dropdown after 50 ms.
+- **Result rows.** Clicking a row opens its file. Ctrl/Cmd-click or a middle click opens it in a new tab (M21, M65). `mousedown` keeps focus in the field. Rows have no `touchstart` handler, so starting a scroll opens nothing.
+- **Focus.** Blur cancels any pending search and schedules the dropdown to close after 50 ms. Refocusing cancels that timer and immediately searches the current input. The refreshed list clears the previous selection and `aria-activedescendant`, so Enter can open the first result.
 - **Screen readers** (M114). The input is a `combobox` (`aria-autocomplete="list"`, `aria-expanded`, `aria-controls`) for the dropdown, a `listbox` with a per-block id (`:60-84`). Each row is an `option` with `aria-selected`, and the highlighted row is named by `aria-activedescendant` (`:213-219`). A visually hidden polite live region (`.hp-visually-hidden`, `:75`) says "1 result" or "<n> results" after each search (`:159`).
 - **Scroll tracking.** While the dropdown is open, `scroll` (capture) and `resize` listeners reposition it, throttled with rAF. They are added to the block's own window (`inputEl.win`, kept in `trackedWin`), so a popout window is tracked too, and removed from that same window (`:32-38`, `:273-290`).
 - **Rerender guard.** `hasUnsavedInlineState()` is true while the trimmed query is non-empty.
@@ -992,9 +992,6 @@ Source: `src/blocks/VaultSearchBlock.ts`. It shows a search field that matches M
 **Live updates:** none. **Auto-height:** none. **Network:** none.
 
 **Settings:** Placeholder text.
-
-**Limits**
-- **Stale results.** `closeDropdown` clears `results` but not the dropdown's DOM. Focusing the field again with a query shows the stale rows: the mouse can still use them, but the keyboard sees an empty list (`:140-142`, `:256-266`).
 
 ---
 
@@ -1036,10 +1033,10 @@ Source: `src/blocks/VaultSearchBlock.ts`. It shows a search field that matches M
 
 **`imageCache.ts`**
 - Thumbnails are at most 400 px, WebP at quality 0.75, generated only for png, jpg, jpeg, gif and webp (not SVG).
-- The cache holds up to 600 entries (`MAX_ENTRIES`, `:11`), above the gallery cap of 500 items, so one gallery never evicts its own thumbnails. Eviction removes the least recently shown entries: a hit moves its entry to the most-recent end (`touch`, `:149-152`; `evict`, `:172-183`).
+- The cache holds up to 600 entries (`MAX_ENTRIES`). A hit marks the entry as recently used. Eviction removes the least recently used entry first. An unlimited gallery (`maxItems: 0`) can exceed the cache capacity.
 - Thumbnail generation has a 5 s timeout, started before the image loads, after which the original URL is used. The result settles once, so a `toBlob` that completes after the timeout creates no blob URL (`resizeToBlob`). An image above 100 megapixels is loaded but not resized.
-- Entries are keyed by path and checked against `mtime`.
-- **Blob URL lifetime.** A gallery calls `retain(url)` for each thumbnail it shows and `release(url)` when it re-renders or unloads (`:93-106`). A blob URL that leaves the cache (eviction, `invalidate`, a stale result) is revoked at once when no gallery shows it; otherwise it is kept as an orphan and revoked at its last release (`drop`, `:142-146`). `destroy()` revokes everything, orphans included.
+- Entries are keyed by path and checked against `mtime`. Concurrent requests for the same path share the pending result. If `invalidate(path)` or `destroy()` removes that work before it finishes, the cache drops the late blob, gives all waiting callers the original resource URL and leaves a newer request for that path intact.
+- **Blob URL lifetime.** `retain(url)` and `release(url)` count references across galleries. On eviction or invalidation, `drop` revokes an unreferenced blob at once. A displayed blob stays in `orphans` until the last release. Plugin unload calls `destroy()` to revoke cached and orphaned blobs and clear pending work.
 - `destroy()` runs on unload and `reset()` on load (`src/main.ts:256`, `:363`).
 
 ## Known defects and doc drift
@@ -1048,7 +1045,7 @@ The code checks for each item are in the block sections above. Items marked *der
 
 1. **Unvalidated arrays.** Array element shapes (`links[]`, `items[]`) are never validated.
 2. **`bookmarks` narrow rule.** The `@container (max-width: 250px)` override of `--hp-grid-cols` loses to the inline value; the `auto-fill` minimum still gives one column in a narrow block.
-3. **Comment drift:** the `observeWidthForAutoHeight` docstring says its cleanup "is registered automatically via `this.register()`" (`src/blocks/BaseBlock.ts:181`). The code does it in `BaseBlock.onunload` (`:255-266`), as CLAUDE.md says.
+3. **Comment drift:** the `observeWidthForAutoHeight` docstring says its cleanup "is registered automatically via `this.register()`" (`src/blocks/BaseBlock.ts:202`). The code does it in `BaseBlock.onunload` (`:290-304`), as CLAUDE.md says.
 4. **README / `BLOCK_META` drift:**
     - `BLOCK_META` says "or other videos": only YouTube, Vimeo and Dailymotion are accepted (shuffle is YouTube-only, as the README says).
     - "Custom HTML content (sanitized)": only inline mode uses `sanitizeHTMLToDom`; `<style>` documents are isolated by the sandbox and the CSP instead.
@@ -1059,24 +1056,24 @@ Fixed by the review-backlog pass of 2026-10-10 and no longer listed here: header
 
 | Test file | Covers |
 |---|---|
-| `tests/blocks/BaseBlock.test.ts` | `renderErrorHint`; `renderHeader` label, hiding and emoji; the error hint after a failed scheduled re-render, async or sync |
+| `tests/blocks/BaseBlock.test.ts` | Header options, error hints on synchronous and asynchronous refresh failures, and ignoring a late rejection after unload |
 | `tests/blocks/BookmarkBlock.test.ts` | `obsidian://` and `mailto:` open externally; a schemeless domain opens as https and creates no note; a vault note opens, a missing one gets a Notice; named delete buttons |
 | `tests/blocks/ButtonGridBlock.test.ts` | Re-measure on width change; a resolvable note opens and a stale link creates none; a URL opens externally; only the column count is inline; named delete buttons |
 | `tests/blocks/ClockBlock.test.ts` | The new minute shows when it starts; a custom format with seconds updates every second |
-| `tests/blocks/EmbeddedNoteBlock.test.ts` | Re-render after a rename and then an edit; links open on click; the header drops a deleted note's title; a re-measure when the note changes size in grow mode; the `markdown-rendered` container |
+| `tests/blocks/EmbeddedNoteBlock.test.ts` | Rename followed by an edit, links, a deleted note’s header, size changes in grow mode, the `markdown-rendered` container and late read success or failure after unload |
 | `tests/blocks/FolderLinksBlock.test.ts` | A listed note opens itself, a modifier opens a tab; a typed link opens after trimming and stripping `[[ ]]`, and a link that resolves to none creates no note; a folder typed with a leading slash |
 | `tests/blocks/GreetingBlock.test.ts` | The new minute; the app-language preset, no name and no trailing comma; the English fallback; a stored preset and name kept; the preset as hint of custom salutations; a stored non-text salutation or emoji renders the default |
 | `tests/blocks/HtmlBlock.test.ts` | A document fitted once it has a size, also after a hidden load; in single column the frame takes its document's height; the frame title; inline fragments keep no style attribute, no remote media and only http(s) links; the CSP before any markup |
-| `tests/blocks/ImageGalleryBlock.test.ts` | A thumbnail finished after unload is not held; a folder typed with slashes; a fixed-height gallery waits for no image; the lightbox Close button and the Tab trap through a video |
+| `tests/blocks/ImageGalleryBlock.test.ts` | Stopping the thumbnail queue on unload, ignoring late thumbnails, folder slashes, fixed-height rendering, lightbox focus restoration, the Close button and tabbing through a video |
 | `tests/blocks/PomodoroBlock.test.ts` | A paused timer survives a remount; a running one keeps counting while no block is mounted |
-| `tests/blocks/QuotesListBlock.test.ts` | The Max quotes default and the field showing 20; the default layout's single daily insight; a re-render when a shown note loses the tag; a single text quote grows to fit, not in Wrap mode; the no-notes hint; the whole first paragraph with its author; the daily quote rolls over at midnight |
-| `tests/blocks/RandomNoteBlock.test.ts` | The card, not the content element, is measured; a re-render when the shown note loses the tag; the picked file opens itself, in a new tab on Ctrl-click |
-| `tests/blocks/RecentFilesBlock.test.ts` | The file itself opens, with a `#` in its name; Ctrl-click and middle click open a tab; exclusions with slashes or another letter case; relative times refreshed while open |
-| `tests/blocks/StaticTextBlock.test.ts` | Save shows the saved text, requests a re-measure, locks the editor while pending, and re-opens on the saved text; an open draft survives unload unless cancelled or replaced meanwhile; links open on click; an error hint when the saved text cannot be rendered; a re-measure when the content changes size, and the grid waits for the Markdown; the `markdown-rendered` container; the named text field; the unsaved state held while a save is pending |
-| `tests/blocks/VaultSearchBlock.test.ts` | `hasUnsavedInlineState`; a result opens on click, not on touchstart; Ctrl-click, middle click and Ctrl+Enter open a tab, a right click opens nothing; the combobox semantics |
+| `tests/blocks/QuotesListBlock.test.ts` | Bounded reads, order across batches and failures, stale errors, defaults, tag changes, single quote sizing, empty states, author lines and daily rollover |
+| `tests/blocks/RandomNoteBlock.test.ts` | Card measurement, tag changes, opening a file in a new tab on Ctrl-click and ignoring a late read after unload |
+| `tests/blocks/RecentFilesBlock.test.ts` | Opening files with `#` in the name, new tabs on Ctrl-click and middle click, folder exclusions, periodic refresh and updating the top timestamp without another vault scan |
+| `tests/blocks/StaticTextBlock.test.ts` | Save and reopen, remeasurement, locking and preserving a pending edit, draft recovery on unload, links, Markdown rendering and errors, the named field and late saves or errors after unload |
+| `tests/blocks/VaultSearchBlock.test.ts` | Unsaved state, Enter after refocus before and after the close delay, cancelling a pending search on blur, pointer and keyboard opening, touch scrolling and combobox semantics |
 | `tests/blocks/VideoEmbedBlock.test.ts` | The Vimeo privacy hash; player, channel and group links; a public video by id; the origin-only referrer |
-| `tests/blocks/VoiceDictationBlock.test.ts` | Settings handling of a key from another device, also after typing, a provider switch and clearing the field; mic disabled for a ciphertext key or no key; one recorder per start; push-to-talk released early, the consent press, a recorder that cannot start, an unload during the start; Whisper form fields; withdrawing consent; the `gpt-transcribe` default; the model notice on a 404; a failed or empty transcription keeps the audio and a note; the stop before the size limit; a folder that differs only in letter case; push-to-talk from the keyboard and with no touch gestures |
-| `tests/utils/pomodoroTimer.test.ts`, `voiceNote.test.ts`, `voiceProviders.test.ts`, `timeout.test.ts`, `configRanges.test.ts`, `imageCache.test.ts` | The timer model; note paths and templates; models, retired ids and size limits; the request timeout; the numeric ranges; LRU eviction and blob URL revocation |
+| `tests/blocks/VoiceDictationBlock.test.ts` | Provider switches in both directions, foreign ciphertext, microphone availability, recording lifecycle, consent, keyboard holds, model and language checks, size limits, post-Stop completion and recovery from transcription or vault failures |
+| `tests/utils/pomodoroTimer.test.ts`, `voiceNote.test.ts`, `voiceProviders.test.ts`, `timeout.test.ts`, `configRanges.test.ts`, `imageCache.test.ts` | Timer model, note paths and templates, model ids and size limits, request timeouts, numeric ranges, LRU eviction and late blob revocation for shared requests after invalidation or restart |
 | `tests/utils/tags.test.ts`, `dailySeed.test.ts`, `noteContent.test.ts`, `urls.test.ts`, `importSanitizer.test.ts` | The helpers above, including the copy `getFilesWithTag` returns, tag matching in any case, with `Tags`/`tag` keys and nested tags, the day number across DST, and the note-text extractor; the import allowlist runs against the real factories |
 | `tests/utils/openTarget.test.ts`, `folderPath.test.ts`, `pathRename.test.ts`, `responsiveGrid.test.ts`, `dragReorder.test.ts`, `emojiPicker.test.ts`, `FolderSuggestModal.test.ts` | Opening files and link targets; folder normalisation and containment; renames in block settings; the gap-aware column template; keyboard reordering; Escape in the picker; the picker without the root |
 

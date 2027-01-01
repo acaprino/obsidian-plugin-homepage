@@ -18,6 +18,22 @@ function countMoves(parent: HTMLElement): () => number {
 }
 
 describe('orderChildren (M78)', () => {
+  it('uses the state-preserving move for a connected item when available', () => {
+    const parent = list('a', 'b', 'c', 'd');
+    const [a, b, c, d] = [...parent.children] as HTMLElement[];
+    const move = vi.fn((node: Node, next: Node | null) => parent.insertBefore(node, next));
+    Object.defineProperty(parent, 'moveBefore', { value: move });
+    document.body.appendChild(parent);
+    try {
+      orderChildren(parent, [a, c, d, b]);
+      expect(move).toHaveBeenCalledTimes(1);
+      expect(move).toHaveBeenCalledWith(b, null);
+      expect([...parent.children].map(e => e.id)).toEqual(['a', 'c', 'd', 'b']);
+    } finally {
+      parent.remove();
+    }
+  });
+
   it('moves nothing when the order is already right', () => {
     const parent = list('a', 'b', 'c');
     const moves = countMoves(parent);
@@ -27,6 +43,7 @@ describe('orderChildren (M78)', () => {
 
   it('moves only the element that is out of place', () => {
     const parent = list('a', 'b', 'c', 'd');
+    Object.defineProperty(parent, 'moveBefore', { value: undefined });
     const [a, b, c, d] = [...parent.children] as HTMLElement[];
     const moves = countMoves(parent);
 

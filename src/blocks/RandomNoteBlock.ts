@@ -27,7 +27,7 @@ export class RandomNoteBlock extends BaseBlock {
     return tag;
   }
 
-  render(el: HTMLElement): void {
+  render(el: HTMLElement): Promise<void> {
     this.containerEl = el;
     el.addClass('random-note-block');
 
@@ -52,10 +52,7 @@ export class RandomNoteBlock extends BaseBlock {
       slowTrigger();
     }));
 
-    this.loadAndRender(el).catch(e => {
-      console.error('[Homepage Blocks] RandomNoteBlock failed to render:', e);
-      this.renderErrorHint(el, 'Couldn’t load a random note — check the console for details.');
-    });
+    return this.renderWithFallback(el, this.loadAndRender(el), 'Couldn’t load a random note — check the console for details.');
   }
 
   private async loadAndRender(el: HTMLElement): Promise<void> {
@@ -117,6 +114,7 @@ export class RandomNoteBlock extends BaseBlock {
           if (this.isStale(gen)) return;
           preview = notePreview(content, cache);
         } catch (e) {
+          if (this.isStale(gen)) return;
           console.error('[Homepage Blocks] RandomNoteBlock failed to read file:', e);
         }
       }

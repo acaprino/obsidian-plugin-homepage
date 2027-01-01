@@ -10,7 +10,11 @@ export function orderChildren(parent: HTMLElement, ordered: HTMLElement[]): void
   // From the end, so each moved element goes right before its settled successor.
   let next: HTMLElement | null = null;
   for (let i = ordered.length - 1; i >= 0; i--) {
-    if (!keep.has(i)) parent.insertBefore(ordered[i], next);
+    if (!keep.has(i)) {
+      // Reinsertion drops focus and reloads iframe content in the moved card.
+      if (parent.moveBefore && ordered[i].parentElement === parent) parent.moveBefore(ordered[i], next);
+      else parent.insertBefore(ordered[i], next);
+    }
     next = ordered[i];
   }
 }

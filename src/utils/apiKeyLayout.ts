@@ -31,10 +31,11 @@ function needsEncryption(layout: LayoutConfig): boolean {
 export async function persistableLayout(
   layout: LayoutConfig,
   readPrior: () => Promise<LayoutConfig | null>,
+  onKeyNotSaved?: () => void,
 ): Promise<LayoutConfig> {
   const known = withKnownCiphertext(layout);
   if (!needsEncryption(known)) return known;
-  return encryptApiKeys(known, await readPrior());
+  return encryptApiKeys(known, await readPrior(), onKeyNotSaved);
 }
 
 /**
@@ -61,49 +62,42 @@ function withKnownCiphertext(layout: LayoutConfig): LayoutConfig {
  * Encrypt every BlockInstance.config.apiKey on the given layout. Returns a new
  * layout with new block objects — never mutates the input.
  *
- * If WebCrypto is unavailable, encryptStringEx returns `ok: false`. To avoid
- * downgrading already-stored ciphertext to plaintext (which would propagate via
- * vault sync), we look up the previously-persisted apiKey from `priorOnDisk` and
- * keep its ciphertext value when the encrypt step fell back to plaintext.
+ * If encryption fails the new key stays in memory. Keep the prior ciphertext
+ * together with its provider, even if the user just selected another provider.
  */
-export async function encryptApiKeys(layout: LayoutConfig, priorOnDisk: LayoutConfig | null): Promise<LayoutConfig> {
-  const buildPriorMap = (blocks: BlockInstance[] | undefined): Map<string, string> => {
-    const m = new Map<string, string>();
+export async function encryptApiKeys(
+  layout: LayoutConfig,
+  priorOnDisk: LayoutConfig | null,
+  onKeyNotSaved?: () => void,
+): Promise<LayoutConfig> {
+  const buildPriorMap = (blocks: BlockInstance[] | undefined): Map<string, BlockInstance['config']> => {
+    const m = new Map<string, BlockInstance['config']>();
     if (!Array.isArray(blocks)) return m;
     for (const b of blocks) {
       const k = b?.config?.apiKey;
-      if (typeof k === 'string' && k) m.set(b.id, k);
+      if (typeof k === 'string' && isEncrypted(k)) m.set(b.id, b.config);
     }
     return m;
   };
   const priorDesktop = buildPriorMap(priorOnDisk?.blocks);
   const priorMobile = buildPriorMap(priorOnDisk?.mobileBlocks);
 
-  const encryptBlocks = async (blocks: BlockInstance[], prior: Map<string, string>): Promise<BlockInstance[]> =>
+  let keyNotSaved = false;
+  const encryptBlocks = async (blocks: BlockInstance[], prior: Map<string, BlockInstance['config']>): Promise<BlockInstance[]> =>
     Promise.all(blocks.map(async (b) => {
       const key = b.config.apiKey;
       if (typeof key !== 'string' || !key || isEncrypted(key)) return b;
       const r = await encryptStringEx(key);
       if (!r.ok) {
-        // Refuse to overwrite a previously-stored ciphertext with plaintext.
+        keyNotSaved = true;
         const previously = prior.get(b.id);
-        if (typeof previously === 'string' && isEncrypted(previously)) {
-          return { ...b, config: { ...b.config, apiKey: previously } };
+        const config: BlockInstance['config'] = { ...b.config, apiKey: previously?.apiKey ?? '' };
+        if (previously && b.type === 'voice-dictation') {
+          config.apiKeyProvider = previously.apiKeyProvider ?? previously.provider ?? 'whisper';
         }
-        // Transient WebCrypto/IndexedDB failure with no prior ciphertext to
-        // fall back to (e.g. import / copy-to-mobile re-minted the id, so the
-        // refuse-to-downgrade lookup above missed). Never write plaintext at
-        // rest just because crypto hiccupped: drop the key from the persisted
-        // copy. The runtime in-memory layout keeps it, and the next save once
-        // WebCrypto recovers will encrypt it properly.
-        if (r.transient) {
-          return { ...b, config: { ...b.config, apiKey: '' } };
-        }
-        // Permanent (no WebCrypto on this platform) with no prior ciphertext:
-        // nothing to protect, so let the plaintext fallback proceed (the warn
-        // is logged inside encryptStringEx).
+        return { ...b, config };
       }
-      if (r.ok) rememberCiphertext(key, r.value);
+      rememberCiphertext(key, r.value);
       return { ...b, config: { ...b.config, apiKey: r.value } };
     }));
 
@@ -111,6 +105,7 @@ export async function encryptApiKeys(layout: LayoutConfig, priorOnDisk: LayoutCo
     encryptBlocks(layout.blocks, priorDesktop),
     encryptBlocks(layout.mobileBlocks, priorMobile),
   ]);
+  if (keyNotSaved) onKeyNotSaved?.();
   return { ...layout, blocks, mobileBlocks };
 }
 

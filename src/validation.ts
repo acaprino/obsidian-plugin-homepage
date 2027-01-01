@@ -183,6 +183,7 @@ export function migrateBlockInstance(b: Record<string, unknown>): Record<string,
   if (m.type === 'voice-dictation' && cfg) {
     if (typeof cfg.whisperApiKey === 'string' && !cfg.apiKey) {
       cfg.apiKey = cfg.whisperApiKey;
+      cfg.apiKeyProvider = 'whisper';
     }
     if (typeof cfg.whisperLanguage === 'string' && !cfg.language) {
       cfg.language = cfg.whisperLanguage;
@@ -258,8 +259,8 @@ const RETIRED_BLOCK_TYPES = new Set(['insight']);
  * survive as a real array but fail `isValidBlockInstance` -- i.e. per-block
  * corruption distinct from the top-level "data.json is unusable" case. Callers
  * can surface this so a partially-corrupt blocks array doesn't lose blocks
- * silently. Blocks past MAX_BLOCKS are reported the same way, since they are
- * lost too (M8); the id dedup is not (a duplicate id carries no content of its own).
+ * silently. The count includes blocks over the limit and conflicting copies
+ * of the same ID. Identical copies do not lose any content.
  */
 export function validateBlocks(
   raw: unknown,
@@ -287,28 +288,23 @@ export function validateBlocks(
   // Kept blocks of a newer version share the limit and the ids: past the limit
   // the newer version would cut them anyway, and one sharing a known block's id
   // would be dropped there by the dedup.
-  const knownIds = new Set(valid.map(b => b.id));
-  const keptIds = new Set<string>();
-  const keep = unknown.filter(b => {
-    const id = b.id as string;
-    if (knownIds.has(id) || keptIds.has(id)) return false;
-    keptIds.add(id);
+  const seen = new Map<string, unknown>();
+  let conflicts = 0;
+  const firstCopy = (id: string, value: unknown): boolean => {
+    if (seen.has(id)) {
+      if (JSON.stringify(seen.get(id)) !== JSON.stringify(value)) conflicts++;
+      return false;
+    }
+    seen.set(id, value);
     return true;
-  });
-  const room = Math.max(0, MAX_BLOCKS - knownIds.size);
+  };
+  const dedup = valid.filter(b => firstCopy(b.id, b));
+  const keep = unknown.filter(b => firstCopy(b.id as string, b));
+  const room = Math.max(0, MAX_BLOCKS - dedup.length);
   const unknownOver = Math.max(0, keep.length - room);
   for (const b of keep.slice(0, room)) onUnknownType?.(b);
-  if (invalidCount + overLimit + unknownOver > 0) onInvalidDropped?.(invalidCount + overLimit + unknownOver);
-  // Dedupe block IDs. A hand-edited or clipboard-imported layout with two blocks
-  // sharing the same id breaks every gs-id selector + Array.find lookup downstream
-  // (edit handles modify the wrong block, remove deletes one but not the duplicate,
-  // PomodoroBlock's id-keyed timerStore double-ticks). First occurrence wins.
-  const seen = new Set<string>();
-  const dedup = valid.filter(b => {
-    if (seen.has(b.id)) return false;
-    seen.add(b.id);
-    return true;
-  });
+  const dropped = invalidCount + overLimit + unknownOver + conflicts;
+  if (dropped > 0) onInvalidDropped?.(dropped);
   return dedup.map(b => {
     const w = Math.min(b.w, columns);
     const out: BlockInstance = {

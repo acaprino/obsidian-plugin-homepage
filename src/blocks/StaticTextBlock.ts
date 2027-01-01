@@ -39,12 +39,7 @@ export class StaticTextBlock extends BaseBlock {
     // requestAutoHeight() dispatches from here once an inline save re-renders.
     this.containerEl = el;
     // Returned, so the grid measures the rendered Markdown rather than an empty box (M34).
-    return this.renderContent(el).catch(e => this.showRenderFailure(el, e));
-  }
-
-  private showRenderFailure(el: HTMLElement, e: unknown): void {
-    console.error('[Homepage Blocks] StaticTextBlock failed to render:', e);
-    this.renderErrorHint(el, 'Couldn’t render this content.');
+    return this.renderWithFallback(el, this.renderContent(el), 'Couldn’t render this content.');
   }
 
   private async renderContent(el: HTMLElement): Promise<void> {
@@ -135,15 +130,18 @@ export class StaticTextBlock extends BaseBlock {
       // the editor counts as unsaved state, which holds off external rerenders.
       void this.plugin.updateBlockConfig(this.instance.id, { content: textarea.value })
         .finally(() => { this.inlineEditActive = false; })
-        .then(() => this.renderContent(el))
+        .then(() => { if (this.containerEl === el) return this.render(el); })
         .then(() => this.requestAutoHeight())
-        .catch(e => this.showRenderFailure(el, e));
+        .catch(e => {
+          console.error('[Homepage Blocks] StaticTextBlock failed to save:', e);
+          if (this.containerEl === el) this.renderErrorHint(el, 'Couldn’t save this content.');
+        });
     };
 
     const cancel = (): void => {
       this.inlineEditActive = false;
       this.draft = null;
-      this.renderContent(el).catch(e => this.showRenderFailure(el, e));
+      void this.render(el);
     };
 
     saveBtn.addEventListener('click', save);

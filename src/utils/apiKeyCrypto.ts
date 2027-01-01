@@ -100,13 +100,10 @@ interface DeviceKeyResult { key: CryptoKey | null; transient: boolean; }
 
 /**
  * Return the device's persistent AES-GCM key, generating and storing it on first use.
- * `key` is null if WebCrypto / IndexedDB are unavailable or generation fails — callers
- * should fall back to storing plaintext (only when `transient` is false).
+ * A missing key prevents encryption. Never write the original secret in its place.
  */
 async function loadDeviceKey(): Promise<DeviceKeyResult> {
   if (cachedKey) return { key: cachedKey, transient: false };
-  // Permanent: WebCrypto is missing entirely. Callers rely on transient=false
-  // here to know the plaintext fallback is the only option on this platform.
   if (!hasWebCrypto()) return { key: null, transient: false };
   // One load at a time: parallel first-use encryptions (one per block) each
   // generated a key, and only the last one stored decrypts after a restart (N6).
@@ -163,33 +160,16 @@ export function isEncrypted(value: string): boolean {
   return typeof value === 'string' && value.startsWith(PREFIX);
 }
 
-/**
- * Result of encryptString — the caller can tell whether the value is real ciphertext
- * (`enc:v1:...`) or plaintext that fell through because WebCrypto was unavailable.
- * The `fallback` flag lets the higher-level encrypt loop refuse to overwrite a
- * previously-stored ciphertext with plaintext on the next save (which would otherwise
- * downgrade the security guarantee for users on cross-platform vault sync).
- */
+/** A failed encryption must never hand a persistable value to the caller. */
 export type EncryptResult =
   | { ok: true; value: string }
-  | { ok: false; reason: 'fallback-plaintext' | 'crypto-error'; value: string; transient: boolean };
+  | { ok: false; reason: 'no-key' | 'crypto-error'; transient: boolean };
 
-/**
- * Encrypt a string with the device key. Returns the ciphertext on success,
- * or the original plaintext when WebCrypto is unavailable. The structured
- * result lets callers distinguish "got real ciphertext" from "had to fall
- * back to plaintext" so they can refuse to overwrite stored ciphertext.
- */
 export async function encryptStringEx(plaintext: string): Promise<EncryptResult> {
   if (!plaintext) return { ok: true, value: plaintext };
   if (isEncrypted(plaintext)) return { ok: true, value: plaintext }; // already encrypted, idempotent
   const { key, transient } = await loadDeviceKey();
-  if (!key) {
-    if (!transient) {
-      console.warn('[Homepage Blocks] WebCrypto unavailable — apiKey will be stored in plaintext on disk');
-    }
-    return { ok: false, reason: 'fallback-plaintext', value: plaintext, transient };
-  }
+  if (!key) return { ok: false, reason: 'no-key', transient };
 
   try {
     const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -201,17 +181,15 @@ export async function encryptStringEx(plaintext: string): Promise<EncryptResult>
     // transient:true so the caller preserves any prior ciphertext or drops the
     // key from the persisted copy, rather than downgrading it to plaintext at
     // rest (the in-memory layout keeps the plaintext; the next save retries).
-    console.error('[Homepage Blocks] API key encryption failed — key left unencrypted this save, will retry', err instanceof Error ? err.message : 'unknown error');
-    return { ok: false, reason: 'crypto-error', value: plaintext, transient: true };
+    console.error('[Homepage Blocks] API key encryption failed, will retry', err instanceof Error ? err.name : 'unknown error');
+    return { ok: false, reason: 'crypto-error', transient: true };
   }
 }
 
-/**
- * Convenience wrapper that returns just the value string. Kept for callers that
- * don't care whether the result was real ciphertext or a plaintext fallback.
- */
+/** For callers that require ciphertext or an error. */
 export async function encryptString(plaintext: string): Promise<string> {
   const r = await encryptStringEx(plaintext);
+  if (!r.ok) throw new Error('Failed to encrypt API key');
   return r.value;
 }
 

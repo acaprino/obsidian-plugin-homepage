@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { App } from 'obsidian';
 import { VaultSearchBlock } from '../../src/blocks/VaultSearchBlock';
 import type { IHomepagePlugin, BlockInstance } from '../../src/types';
@@ -73,8 +73,9 @@ describe('VaultSearchBlock result picking (N11)', () => {
 });
 
 describe('VaultSearchBlock opening (M21, M65)', () => {
-  beforeEach(() => { document.body.empty(); });
-  async function searchFor(name: string, path: string) {
+  beforeEach(() => { document.body.empty(); vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+  function searchFor(name: string, path: string, waitMs = 200) {
     const opened: { path: string; mode: unknown }[] = [];
     const linkText: string[] = [];
     const app = {
@@ -86,34 +87,57 @@ describe('VaultSearchBlock opening (M21, M65)', () => {
     } as unknown as App;
     const instance: BlockInstance = { id: 's1', type: 'vault-search', x: 0, y: 0, w: 2, h: 2, config: {} };
     const el = document.body.createDiv();
-    new VaultSearchBlock(app, instance, { app } as unknown as IHomepagePlugin).render(el);
+    const block = new VaultSearchBlock(app, instance, { app } as unknown as IHomepagePlugin);
+    block.load();
+    block.render(el);
     const input = el.querySelector('.vault-search-input') as HTMLInputElement;
+    input.focus();
     input.value = name.slice(0, 3);
     input.dispatchEvent(new Event('input'));
-    await new Promise(resolve => setTimeout(resolve, 200));
-    return { opened, linkText, input };
+    vi.advanceTimersByTime(waitMs);
+    return { opened, linkText, input, block };
   }
 
-  it('opens the file itself, in a new tab on Ctrl-click or middle click', async () => {
-    const s = await searchFor('#5 Bug', 'Issues/#5 Bug.md');
+  it.each([10, 100])('restores a selectable result when focus returns after %i ms', delay => {
+    const { input, opened, block } = searchFor('Meeting', 'Meeting.md');
+    input.blur();
+    vi.advanceTimersByTime(delay);
+    input.focus();
+    vi.advanceTimersByTime(100);
+    expect(input.getAttribute('aria-expanded')).toBe('true');
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect(opened.map(item => item.path)).toEqual(['Meeting.md']);
+    block.unload();
+  });
+
+  it('does not reopen the dropdown when a pending search loses focus', () => {
+    const { input, block } = searchFor('Meeting', 'Meeting.md', 10);
+    input.blur();
+    vi.advanceTimersByTime(200);
+    expect(input.getAttribute('aria-expanded')).toBe('false');
+    block.unload();
+  });
+
+  it('opens the file itself, in a new tab on Ctrl-click or middle click', () => {
+    const s = searchFor('#5 Bug', 'Issues/#5 Bug.md');
     const item = () => document.querySelector('.vault-search-result') as HTMLElement;
     item().dispatchEvent(new MouseEvent('click', { ctrlKey: true }));
     expect(s.opened).toEqual([{ path: 'Issues/#5 Bug.md', mode: 'tab' }]);
     expect(s.linkText).toEqual([]);
   });
 
-  it('opens on a middle click, and Ctrl+Enter opens a tab', async () => {
-    const s = await searchFor('Meeting', 'Meeting.md');
+  it('opens on a middle click, and Ctrl+Enter opens a tab', () => {
+    const s = searchFor('Meeting', 'Meeting.md');
     (document.querySelector('.vault-search-result') as HTMLElement).dispatchEvent(new MouseEvent('auxclick', { button: 1 }));
-    const s2 = await searchFor('Meeting', 'Meeting.md');
+    const s2 = searchFor('Meeting', 'Meeting.md');
     s2.input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true }));
 
     expect(s.opened.map(o => o.mode)).toEqual(['tab']);
     expect(s2.opened.map(o => o.mode)).toEqual(['tab']);
   });
 
-  it('does not open on a right-click', async () => {
-    const s = await searchFor('Meeting', 'Meeting.md');
+  it('does not open on a right-click', () => {
+    const s = searchFor('Meeting', 'Meeting.md');
     (document.querySelector('.vault-search-result') as HTMLElement).dispatchEvent(new MouseEvent('auxclick', { button: 2 }));
     expect(s.opened).toEqual([]);
   });

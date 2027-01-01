@@ -1,4 +1,5 @@
-import { Setting, moment } from 'obsidian';
+import { Setting, TFile } from 'obsidian';
+import { moment } from '../utils/moment';
 import { BaseBlock } from './BaseBlock';
 import { rangedNumber } from '../utils/configRanges';
 import { isInFolder, normalizeFolderPath } from '../utils/folderPath';
@@ -39,7 +40,14 @@ export class RecentFilesBlock extends BaseBlock {
       if (!file.path.endsWith('.md')) return;
       const cfg = this.instance.config as RecentFilesConfig;
       if (excludedFolders(cfg.excludeFolders).some(folder => isInFolder(file.path, folder))) return;
-      if (file.path === this.topPath) return;
+      if (file.path === this.topPath && file instanceof TFile) {
+        const first = this.timeLabels[0];
+        if (first) {
+          first[1] = file.stat.mtime;
+          first[0].setText(moment(file.stat.mtime).fromNow());
+        }
+        return;
+      }
       trigger();
     }));
     // Relative times age while the homepage stays open: rewrite them each minute (M84).

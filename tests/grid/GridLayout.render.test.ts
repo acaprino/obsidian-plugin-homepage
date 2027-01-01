@@ -3,6 +3,8 @@ import { Notice, type App } from 'obsidian';
 import { GridLayout } from '../../src/GridLayout';
 import { BaseBlock } from '../../src/blocks/BaseBlock';
 import { Phase } from '../../src/grid/phase';
+import { AUTO_HEIGHT_ATTR } from '../../src/grid/AutoHeight';
+import { RemoveBlockConfirmModal } from '../../src/modals/RemoveBlockConfirmModal';
 import { MAX_BLOCKS, getDefaultLayout } from '../../src/validation';
 import { BlockRegistry } from '../../src/BlockRegistry';
 import { ClockBlock } from '../../src/blocks/ClockBlock';
@@ -32,7 +34,7 @@ function makePlugin(over: Partial<LayoutConfig> = {}, mobileActive = false): IHo
   const plugin: IHomepagePlugin = {
     app: {} as App,
     layout,
-    saveLayout: async (l) => { plugin.layout = l; },
+    saveLayout: async (l) => { plugin.layout = l; return 'saved'; },
     saveActiveBlocks: async (b) => { plugin.layout = { ...plugin.layout, blocks: b }; },
     updateBlockConfig: async () => {},
     isMobileActive: () => mobileActive,
@@ -61,6 +63,21 @@ beforeEach(() => {
   registerTestBlocks();
   document.body.empty();
   host = document.body.createDiv({ cls: 'homepage-view' });
+});
+
+it('mounts blocks and observes a narrow pane even when its DOM has another HTMLElement constructor', () => {
+  const plugin = makePlugin({ blocks: [clock('a')] });
+  narrowPane(host);
+  const grid = new GridLayout(host, plugin.app, plugin, () => {});
+  vi.stubGlobal('HTMLElement', class extends HTMLElement {});
+  try {
+    grid.render(plugin.layout.blocks, 3);
+    expect(host.querySelector('.homepage-block-wrapper')).toBeTruthy();
+    expect(grid.effectiveColumns).toBe(1);
+  } finally {
+    vi.unstubAllGlobals();
+    grid.destroy();
+  }
 });
 
 describe('GridLayout — empty state', () => {
@@ -140,6 +157,49 @@ describe('GridLayout — block wrapper DOM (extraction safety net)', () => {
 describe('GridLayout — collapsed blocks after a reload (M5)', () => {
   const renderedH = (grid: GridLayout): number =>
     (grid.gridStack!.getGridItems()[0] as HTMLElement & { gridstackNode?: { h: number } }).gridstackNode!.h;
+
+  it('reopens a folded fixed-height block at its newly edited height', () => {
+    BlockRegistry.register({
+      type: 'recent-files', displayName: 'Files', defaultConfig: {}, defaultSize: { w: 1, h: 4 },
+      create: (app, instance, plugin) => new (class extends BaseBlock {
+        render(el: HTMLElement): void { this.renderHeader(el, 'Files'); }
+      })(app, instance, plugin),
+    });
+    const { grid, plugin } = editingGrid([clock('a', { type: 'recent-files', h: 4, collapsed: true, _expandedH: 4 })]);
+    grid.phase = Phase.Ready;
+    grid.gridStack!.update(grid.gridStack!.getGridItems()[0], { h: 6 });
+    grid.setEditMode(false);
+    expect(renderedH(grid)).toBe(1);
+    host.querySelector<HTMLElement>('.block-header-zone')!.click();
+    expect(renderedH(grid)).toBe(6);
+    expect(plugin.activeBlocks()[0].h).toBe(6);
+    grid.destroy();
+  });
+
+  it('remeasures a reopened automatic block and leaves the stored height unchanged', async () => {
+    BlockRegistry.register({
+      type: 'static-text', displayName: 'Text', defaultConfig: {}, defaultSize: { w: 1, h: 4 }, autoHeight: true,
+      create: (app, instance, plugin) => new (class extends BaseBlock {
+        render(el: HTMLElement): void {
+          this.renderHeader(el, 'Text');
+          el.setAttribute(AUTO_HEIGHT_ATTR, '');
+          Object.defineProperty(el, 'offsetHeight', { get: () => 100 });
+        }
+      })(app, instance, plugin),
+    });
+    const { grid, plugin } = editingGrid([clock('a', { type: 'static-text', h: 4, collapsed: true, _expandedH: 8 })]);
+    grid.phase = Phase.Ready;
+    grid.gridStack!.update(grid.gridStack!.getGridItems()[0], { h: 6 });
+    grid.setEditMode(false);
+    const frame = () => new Promise(resolve => window.requestAnimationFrame(resolve));
+    await frame();
+    expect(renderedH(grid)).toBe(1);
+    host.querySelector<HTMLElement>('.block-header-zone')!.click();
+    await frame();
+    expect(plugin.activeBlocks()[0].h).toBe(4);
+    expect(renderedH(grid)).toBe(2);
+    grid.destroy();
+  });
 
   it('draws a collapsed block one row high, although the stored h is the expanded height', () => {
     // What collapsing saves: collapsed + _expandedH, while h keeps the expanded value.
@@ -348,6 +408,95 @@ function editingGrid(blocks: BlockInstance[], columns = 3) {
   return { plugin, grid, gridEl: grid.getElement() };
 }
 
+describe('GridLayout — free placement', () => {
+  it.each([false, true])('removing a card respects compactLayout=%s and saves the remaining resize', compactLayout => {
+    const blocks = [clock('a'), clock('b', { type: 'static-text', y: 7, h: 4, collapsed: true, _expandedH: 4 })];
+    const plugin = makePlugin({ blocks, compactLayout });
+    const grid = new GridLayout(host, plugin.app, plugin, l => { plugin.layout = l; });
+    grid.render(blocks, 3);
+    grid.setEditMode(true);
+    grid.gridStack!.update(grid.gridStack!.getGridItems()[1], { h: 6 });
+    const open = vi.spyOn(RemoveBlockConfirmModal.prototype, 'open').mockImplementationOnce(function (this: RemoveBlockConfirmModal) {
+      this.onOpen();
+      this.contentEl.querySelector<HTMLButtonElement>('.mod-warning')!.click();
+    });
+    host.querySelector<HTMLButtonElement>('[gs-id="a"] .block-remove-btn')!.click();
+    open.mockRestore();
+    expect(plugin.activeBlocks()).toMatchObject([{ id: 'b', y: compactLayout ? 0 : 7, h: 6, _expandedH: 6 }]);
+    grid.destroy();
+  });
+
+  it('preserves a deliberate gap on entering and leaving edit mode', () => {
+    const blocks = [clock('a', { h: 2 }), clock('b', { y: 7 })];
+    const plugin = makePlugin({ blocks, compactLayout: false });
+    const grid = new GridLayout(host, plugin.app, plugin, l => { plugin.layout = l; });
+    grid.render(blocks, 3);
+    grid.setEditMode(true);
+    const editY = grid.gridStack!.getGridItems().map(el => el.gridstackNode!.y);
+    grid.phase = Phase.Ready;
+    grid.setEditMode(false);
+    expect(plugin.activeBlocks().map(b => b.y)).toEqual([0, 7]);
+    expect(editY).toEqual([0, 7]);
+    grid.destroy();
+  });
+
+  it('keeps free space when a block shrinks, and moves only blocks that collide when it grows', async () => {
+    let height = 100;
+    class Resizing extends BaseBlock {
+      render(el: HTMLElement): void {
+        el.closest<HTMLElement>('.homepage-block-wrapper')!.style.padding = '12px';
+        el.setAttribute(AUTO_HEIGHT_ATTR, '');
+        Object.defineProperty(el, 'offsetHeight', { get: () => height });
+      }
+    }
+    BlockRegistry.register({
+      type: 'static-text', displayName: 'Text', defaultConfig: {}, defaultSize: { w: 1, h: 4 }, autoHeight: true,
+      create: (app, instance, plugin) => new Resizing(app, instance, plugin),
+    });
+    const blocks = [clock('a', { type: 'static-text', h: 4 }), clock('b', { y: 7 }), clock('c', { x: 1, y: 7 })];
+    const plugin = makePlugin({ blocks, compactLayout: false });
+    const grid = new GridLayout(host, plugin.app, plugin, l => { plugin.layout = l; });
+    grid.render(blocks, 3);
+    const [a, b, c] = grid.gridStack!.getGridItems();
+    const frame = () => new Promise(resolve => window.requestAnimationFrame(resolve));
+    await frame();
+    expect(a.gridstackNode!.h).toBe(2);
+    expect(b.gridstackNode!.y).toBe(7);
+    height = 600;
+    grid.requestAutoHeight(a, blocks[0]);
+    await frame();
+    expect(a.gridstackNode!.h).toBe(9);
+    expect(b.gridstackNode!.y).toBe(9);
+    expect(c.gridstackNode!.y).toBe(7);
+    grid.destroy();
+  });
+});
+
+describe('GridLayout — swapping unequal neighbors', () => {
+  it.each(['up', 'down'])('preserves both outer edges and the gap when moving %s', direction => {
+    const { grid, plugin, gridEl } = editingGrid([clock('a'), clock('b', { x: 2, w: 2 })], 4);
+    const id = direction === 'up' ? 'b' : 'a';
+    gridEl.querySelector<HTMLButtonElement>(`[gs-id="${id}"] .block-move-${direction}-btn`)!.click();
+    expect(plugin.activeBlocks().map(b => [b.x, b.y])).toEqual([[3, 0], [0, 0]]);
+    grid.destroy();
+  });
+
+  it('keeps the narrow neighbor after the wider one on the same row', () => {
+    const { grid, plugin, gridEl } = editingGrid([clock('a'), clock('b', { x: 1, w: 2 })]);
+    gridEl.querySelector<HTMLButtonElement>('[gs-id="a"] .block-move-down-btn')!.click();
+    expect(plugin.activeBlocks().map(b => [b.x, b.y])).toEqual([[2, 0], [0, 0]]);
+    expect(grid.gridStack!.getGridItems().every(el => el.gridstackNode!.y === 0)).toBe(true);
+    grid.destroy();
+  });
+
+  it('moves a block below a taller neighbor when a swap would overlap it', () => {
+    const { grid, plugin, gridEl } = editingGrid([clock('a', { h: 1 }), clock('b', { x: 1, w: 2 }), clock('c', { y: 1 })]);
+    gridEl.querySelector<HTMLButtonElement>('[gs-id="a"] .block-move-down-btn')!.click();
+    expect(plugin.activeBlocks().map(b => [b.x, b.y])).toEqual([[2, 0], [0, 0], [0, 3]]);
+    grid.destroy();
+  });
+});
+
 describe('GridLayout — single-column edit mode (M25)', () => {
   it('positions blocks with GridStack while editing, so a drag lands where it is dropped', () => {
     const plugin = makePlugin({ blocks: [clock('a'), clock('b', { y: 3 })], columns: 1 } as Partial<LayoutConfig>);
@@ -480,6 +629,21 @@ describe('GridLayout — GridStack and the DOM order (M78)', () => {
 
 describe('GridLayout — the drag handle', () => {
   type Draggable = HTMLElement & { ddElement?: { ddDraggable?: { dragEls: HTMLElement[] } } };
+
+  it('installs resize handles only on the editor, never on the retiring view', () => {
+    const plugin = makePlugin({ blocks: [clock('a')] });
+    const grid = new GridLayout(host, plugin.app, plugin, l => { plugin.layout = l; });
+    grid.render(plugin.activeBlocks(), 3);
+    const retired = grid.gridStack!.getGridItems()[0];
+    const observer = new MutationObserver(() => {});
+    observer.observe(retired, { childList: true });
+    grid.setEditMode(true);
+    const added = observer.takeRecords().flatMap(r => [...r.addedNodes]);
+    observer.disconnect();
+    expect(added.filter(el => el instanceof HTMLElement && el.matches('.ui-resizable-handle'))).toHaveLength(0);
+    expect(host.querySelectorAll('.ui-resizable-handle')).toHaveLength(3);
+    grid.destroy();
+  });
 
   it('is the only part of a block that drags in edit mode', () => {
     const { gridEl } = editingGrid([clock('a')]);

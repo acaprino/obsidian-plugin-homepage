@@ -8,7 +8,7 @@ import { App, CachedMetadata, Plugin, TFile, getAllTags } from 'obsidian';
  */
 export function cacheHasTag(cache: CachedMetadata | null, tag: string): boolean {
   const want = tag.toLowerCase();
-  return (getAllTags(cache ?? ({} as CachedMetadata)) ?? []).some(t => {
+  return (getAllTags(cache ?? {}) ?? []).some(t => {
     const have = t.toLowerCase();
     return have === want || have.startsWith(want + '/');
   });

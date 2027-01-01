@@ -295,17 +295,11 @@ export class PomodoroBlock extends BaseBlock {
     // Start/Pause button text + icon
     if (this.startPauseBtn) {
       const label = this.startPauseBtn.querySelector('.pomodoro-btn-label');
-      const icon = this.startPauseBtn.querySelector('.pomodoro-btn-icon');
-      if (this.state.phase === 'idle') {
-        label?.setText('Start');
-        if (icon instanceof HTMLElement) setIcon(icon, 'play');
-      } else if (this.state.running) {
-        label?.setText('Pause');
-        if (icon instanceof HTMLElement) setIcon(icon, 'pause');
-      } else {
-        label?.setText('Resume');
-        if (icon instanceof HTMLElement) setIcon(icon, 'play');
-      }
+      const icon = this.startPauseBtn.querySelector<HTMLElement>('.pomodoro-btn-icon');
+      const idle = this.state.phase === 'idle';
+      const running = !idle && this.state.running;
+      label?.setText(idle ? 'Start' : running ? 'Pause' : 'Resume');
+      if (icon) setIcon(icon, running ? 'pause' : 'play');
     }
   }
 

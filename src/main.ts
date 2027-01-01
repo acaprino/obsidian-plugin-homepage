@@ -1,6 +1,6 @@
 import { Notice, Platform, Plugin, WorkspaceLeaf, normalizePath } from 'obsidian';
 import { VIEW_TYPE, HomepageView } from './HomepageView';
-import { BlockInstance, LayoutConfig, LayoutPriority, OpenMode, IHomepagePlugin } from './types';
+import { BlockInstance, LayoutConfig, LayoutPriority, LayoutSaveResult, OpenMode, IHomepagePlugin } from './types';
 import { getDefaultLayout, toStoredLayout } from './validation';
 import { DataFileGuard, fileName, loadLayoutWithRecovery, loadProblemMessage, newerVersionNotice } from './utils/loadRecovery';
 import { BlockRegistry } from './BlockRegistry';
@@ -270,7 +270,7 @@ export default class HomepagePlugin extends Plugin implements IHomepagePlugin {
     const loaded = await loadLayoutWithRecovery(raw, this.dataFilePath(), this.app.vault.adapter);
     if (loaded.problem) {
       if (loaded.problem.kind === 'blocks-dropped') {
-        console.warn(`[Homepage Blocks] ${loaded.problem.count} block(s) were dropped from the layout on load (invalid, or past the block limit)`);
+        console.warn(`[Homepage Blocks] ${loaded.problem.count} block(s) were dropped on load (invalid, conflicting ID, or past the block limit)`);
       }
       new Notice(loadProblemMessage(loaded.problem, loaded.backupPath), 12_000);
     }
@@ -450,49 +450,50 @@ export default class HomepagePlugin extends Plugin implements IHomepagePlugin {
 
   // ── Persistence ───────────────────────────────────────────────────
 
-  private savePromise = Promise.resolve();
-  /** Counts saveLayout calls, so a synced reload can tell that a local save happened meanwhile. */
-  private saveSeq = 0;
+  private savePromise: Promise<LayoutSaveResult> = Promise.resolve('saved');
+  /** A newer local save or external notification supersedes pending sync reads. */
+  private layoutSeq = 0;
   private saveErrorNotified = false;
+  private keySaveErrorNotified = false;
   private dataGuard: DataFileGuard | null = null;
 
-  async saveLayout(layout: LayoutConfig): Promise<void> {
-    this.saveSeq++;
+  saveLayout(layout: LayoutConfig): Promise<LayoutSaveResult> {
+    this.layoutSeq++;
     this.layout = layout;
     // Serialize save ordering AND await the pre-save encryption inside the
     // chain so a later-queued save sees the updated ciphertext format.
-    this.savePromise = this.savePromise.then(async () => {
+    this.savePromise = this.savePromise.then(async (): Promise<LayoutSaveResult> => {
       // A broken data.json that could not be backed up at load must not be
       // written over: each save retries the copy and writes only once it exists.
       if (this.dataGuard) {
         const { allowed, backupPath } = await this.dataGuard.allowWrite();
         if (backupPath) new Notice(`Homepage blocks: the original data.json was saved as ${fileName(backupPath)}; saving resumes.`, 12_000);
-        if (!allowed) return;
+        if (!allowed) return 'blocked';
       }
       // Keys are encrypted into a copy, so the live layout the blocks read from
       // stays plaintext. With no plaintext key to encrypt, the layout is written
       // as it is and the prior-on-disk read is skipped (every drag / auto-height persist).
       // toStoredLayout puts data from a newer plugin version back where it reads it (M58).
-      const stored = toStoredLayout(await persistableLayout(layout, () => this.readPriorLayout()));
+      let keyNotSaved = false;
+      const stored = toStoredLayout(await persistableLayout(layout, () => this.readPriorLayout(), () => { keyNotSaved = true; }));
       await this.saveData(stored);
       this.lastWrittenJson = JSON.stringify(stored);
-    }).then(
-      () => { this.saveErrorNotified = false; },
-      (err) => {
-        // In-memory state stays authoritative so the session keeps working.
-        // The user needs to know that the edit didn't persist though.
-        // Log only err.message (mirrors VoiceDictation's pattern) so a future
-        // Electron version that attaches the failed-write payload to the error
-        // object can never echo plaintext apiKey content into DevTools.
-        const safeMsg = err instanceof Error ? err.message : 'unknown error';
-        console.error('[Homepage Blocks] Failed to save layout:', safeMsg);
-        if (!this.saveErrorNotified) {
-          this.saveErrorNotified = true;
-          new Notice('Homepage blocks: failed to save layout. Check disk space / permissions.', 8000);
-        }
-      },
-    );
-    await this.savePromise;
+      this.saveErrorNotified = false;
+      if (keyNotSaved && !this.keySaveErrorNotified) {
+        new Notice('Homepage blocks: the new voice API key is only in memory. Encryption will be retried on the next save.', 10_000);
+      }
+      this.keySaveErrorNotified = keyNotSaved;
+      return keyNotSaved ? 'key-not-saved' : 'saved';
+    }).catch((err: unknown): LayoutSaveResult => {
+      // The error payload may contain the layout, including credentials.
+      console.error('[Homepage Blocks] Failed to save layout:', err instanceof Error ? err.name : 'unknown error');
+      if (!this.saveErrorNotified) {
+        this.saveErrorNotified = true;
+        new Notice('Homepage blocks: failed to save layout. Check disk space / permissions.', 8000);
+      }
+      return 'failed';
+    });
+    return this.savePromise;
   }
 
   /**
@@ -544,12 +545,20 @@ export default class HomepagePlugin extends Plugin implements IHomepagePlugin {
    * holds no usable layout is backed up as at load, and the loaded layout stays.
    */
   async onExternalSettingsChange(): Promise<void> {
+    const seq = ++this.layoutSeq;
     await this.savePromise;
-    const seq = this.saveSeq;
-    const raw = await this.loadData() as unknown;
-    if (raw === null) return;
+    if (seq !== this.layoutSeq) return;
+    let raw: unknown;
+    try {
+      raw = await this.loadData();
+    } catch {
+      if (seq === this.layoutSeq) new Notice('Homepage blocks: could not read the synced layout. Keeping the current layout.', 10_000);
+      return;
+    }
+    if (seq !== this.layoutSeq || raw === null) return;
     if (raw !== undefined && this.lastWrittenJson !== null && JSON.stringify(raw) === this.lastWrittenJson) return;
     const loaded = await loadLayoutWithRecovery(raw, this.dataFilePath(), this.app.vault.adapter);
+    if (seq !== this.layoutSeq) return;
     if (loaded.problem) {
       this.dataGuard = loaded.guard;
       console.warn('[Homepage Blocks] data.json changed on disk but holds no usable layout; the loaded layout was kept');
@@ -557,16 +566,15 @@ export default class HomepagePlugin extends Plugin implements IHomepagePlugin {
       new Notice(`Homepage blocks: data.json changed on disk but could not be used, so the current layout was kept.${backup}`, 12_000);
       return;
     }
+    const { layout, stable, unreadable } = await decryptApiKeys(loaded.layout);
+    if (seq !== this.layoutSeq) return;
     const views = this.homepageViews();
     if (views.some(v => v.isEditing())) {
       new Notice('Homepage blocks: the layout changed on another device. Leaving edit mode keeps the layout shown here.', 10_000);
       return;
     }
-    const { layout, stable, unreadable } = await decryptApiKeys(loaded.layout);
-    // A save made here while the file was read is written after it, so it wins,
-    // as it did before synced files were loaded; adopting the file now would
-    // leave memory and disk disagreeing.
-    if (this.saveSeq !== seq) return;
+    this.lastWrittenJson = null;
+    this.dataGuard = loaded.guard;
     // A queued position save was computed against the layout being replaced.
     for (const view of views) view.cancelPendingPersist();
     this.layout = layout;
@@ -577,20 +585,12 @@ export default class HomepagePlugin extends Plugin implements IHomepagePlugin {
     for (const view of views) await view.reload(true);
   }
 
-  /**
-   * The layout currently on disk, for encryptApiKeys to refuse to overwrite a
-   * stored ciphertext with plaintext when WebCrypto is gated (cross-platform
-   * vault sync: ciphertext on desktop, plaintext on a restricted mobile). A read
-   * failure is benign: without prior context the plaintext fallback proceeds
-   * (encryptStringEx still warns), since refusing the save would be worse.
-   */
+  /** Abort this write if we cannot tell whether there is an older ciphertext to preserve. */
   private async readPriorLayout(): Promise<LayoutConfig | null> {
-    try {
-      const prior = await this.loadData() as unknown;
-      return prior && typeof prior === 'object' && !Array.isArray(prior) ? prior as LayoutConfig : null;
-    } catch {
-      return null;
-    }
+    const prior = await this.loadData() as unknown;
+    if (prior === null) return null;
+    if (!prior || typeof prior !== 'object' || Array.isArray(prior)) throw new Error('Unreadable prior layout');
+    return prior as LayoutConfig;
   }
 
   async saveActiveBlocks(blocks: BlockInstance[]): Promise<void> {
@@ -609,12 +609,7 @@ export default class HomepagePlugin extends Plugin implements IHomepagePlugin {
    */
   async updateBlockConfig(id: string, patch: Record<string, unknown>): Promise<void> {
     // Queue behind the writes already pending so this one lands after them.
-    try {
-      await this.savePromise;
-    } catch {
-      // Prior save's failure has already been notified in saveLayout's chain;
-      // reading the current in-memory layout is still the right move.
-    }
+    await this.savePromise;
     const live = this.activeBlocks();
     if (!live.some(b => b.id === id)) {
       // The block was removed (or its id re-minted by an import / copy-to-mobile)

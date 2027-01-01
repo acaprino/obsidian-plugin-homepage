@@ -141,15 +141,14 @@ export class EditToolbar {
     this.toolbarEl.toggleAttribute('inert', !this.editMode);
     // Mirror the toolbar state on the view so CSS can flip scroll ownership
     // (sticky toolbar) without a .homepage-view:has(...) selector.
-    const view = this.toolbarEl.closest('.homepage-view');
-    if (view instanceof HTMLElement) view.toggleClass('hp-toolbar-open', this.editMode);
+    this.toolbarEl.closest<HTMLElement>('.homepage-view')?.toggleClass('hp-toolbar-open', this.editMode);
   }
 
   private renderToolbar(): void {
     // Redrawn on each mode change and after the fit zoom: keep the focused
     // control focused instead of dropping it to <body> (M73).
     const active = this.toolbarEl.doc.activeElement;
-    const refocus = active instanceof HTMLElement && this.toolbarEl.contains(active) ? active.classList[0] : undefined;
+    const refocus = active && this.toolbarEl.contains(active) ? active.classList[0] : undefined;
     this.buildToolbar();
     if (refocus) this.toolbarEl.querySelector<HTMLElement>(`.${CSS.escape(refocus)}`)?.focus({ preventScroll: true });
   }

@@ -318,7 +318,7 @@ Unnamed `@container` queries resolve against the nearest suitable ancestor:
 - pomodoro: height ≤220 `:3778`, height ≤120 `:3816`
 
 Two exceptions use `@media`:
-- the lightbox, `(max-width: 600px)` `:2039`, because it is mounted on `document.body` with no container ancestor (`:2038`)
+- the lightbox, `(max-width: 600px)` `:2039`, mounted on the opening thumbnail’s `opener.doc.body` with no container ancestor (`:2038`)
 - `(prefers-reduced-motion: reduce)` `:3911`
 
 Rules in these queries that do not take effect **(inferred)**:
@@ -340,7 +340,7 @@ Rules in these queries that do not take effect **(inferred)**:
   - Greeting, clock and random note become inline-size containers, like pomodoro and voice (`:3165-3170`): with size containment they had no intrinsic height and sat at the 60px floor.
   - The HTML block's document frame takes `height: var(--hp-iframe-height, 150px)`, which `HtmlBlock` sets to the document's height, unscaled, and refits only when the frame's width changes (a refit on its own height change grew it on every round); video embeds keep `aspect-ratio: 16 / 9` (`:2274-2285`).
   - Pomodoro and voice drop the absolute `.block-content` positioning they use in the grid (`:3658-3662`). They become inline-size containers, with a 100px ring (`:3182-3184`) and a 56px mic (`:1488-1490`). Buttons get a 44px min-height.
-- **Order:** DOM order becomes visual order, so items are put in `(y, x)` order: at init (`GridLayout.ts:494`) and when narrowing (`ResponsiveColumns.ts:208`). `orderChildren` (`src/grid/domOrder.ts`) moves only the items out of place and leaves the longest run already in order where it is, so an iframe that stays put is not reloaded (a playing video kept playing).
+- **Order:** DOM order becomes visual order, so items are put in `(y, x)` order: at init (`GridLayout.ts:494`) and when narrowing (`ResponsiveColumns.ts:208`). `orderChildren` (`src/grid/domOrder.ts`) moves only the items out of place and leaves the longest run already in order where it is, so an iframe that stays put is not reloaded (a playing video kept playing). It also preserves the state of moved items on hosts with `moveBefore`.
 - **Narrow and mobile tweaks:**
   - ≤540px: `gap: 8px; padding: 8px` (`:3157-3160`). This literal replaces `--hp-padding`.
   - `.is-mobile`: `gap: 6px` plus bottom safe-area padding (`:3900-3903`).
@@ -425,7 +425,7 @@ The `.homepage-view` focus rings and the reduced-motion rule (`.homepage-view, .
 |---|---|---|
 | Block settings modal, incl. preview card `div.settings-preview-card.homepage-block-wrapper` (`BlockSettingsModal.ts:68-76`) | Obsidian modal | The tokens are declared on `.hp-block-settings-modal` (`styles.css:8-37`), so the preview shows the default card padding and the elevation shadows. A snippet value on `.homepage-view` does not reach it. The swatch focus ring promised at `BlockSettingsModal.ts:332-333` is scoped to `.homepage-view` (`styles.css:2639`). The reorder grips of settings lists are `button.drag-grip` with the button chrome removed (`:4029-4036`) |
 | Add Block `SuggestModal` | Obsidian modal | `--hp-space-*` fallbacks apply (same values) |
-| Gallery lightbox | `doc.body` (`ImageGalleryBlock.ts:47`) | `@media (max-width: 600px)` instead of container queries (`:2038-2039`). Its Close button `.gallery-lightbox-close` sits top right (`:4021-4026`) |
+| Gallery lightbox | `opener.doc.body` (`ImageGalleryBlock.ts:32-44`) | Uses `@media (max-width: 600px)` (`:2038-2039`). The Close button `.gallery-lightbox-close` sits at the top right (`:4021-4026`) |
 | Vault-search dropdown | `el.doc.body` (`VaultSearchBlock.ts:80`) | positioned by inline `--hp-search-dropdown-*` |
 | HTML block iframe (HTML containing `<style>`) | `srcdoc` iframe | each `var(--x)` referenced in the HTML is resolved against `getComputedStyle(doc.body)` and copied to the iframe's `:root` (`HtmlBlock.ts:80-108`, verified in code). `--hp-*` tokens and the accent overrides on a card are therefore not visible inside the iframe; theme variables are. The bridge stylesheet gives the iframe's `body` `display: flow-root`, so a first child's top margin stays inside it. See [blocks](blocks.md) |
 

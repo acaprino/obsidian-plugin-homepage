@@ -115,10 +115,13 @@ export interface BlockFactory {
   create(app: App, instance: BlockInstance, plugin: IHomepagePlugin): BaseBlock;
 }
 
+/** A partial save keeps the new voice key in memory while persisting the rest. */
+export type LayoutSaveResult = 'saved' | 'blocked' | 'failed' | 'key-not-saved';
+
 export interface IHomepagePlugin {
   app: App;
   layout: LayoutConfig;
-  saveLayout(layout: LayoutConfig): Promise<void>;
+  saveLayout(layout: LayoutConfig): Promise<LayoutSaveResult>;
   /** Save a new blocks array into the active field (mobileBlocks on mobile+separate, blocks otherwise). */
   saveActiveBlocks(blocks: BlockInstance[]): Promise<void>;
   /**

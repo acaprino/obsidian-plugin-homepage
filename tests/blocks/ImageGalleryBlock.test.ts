@@ -18,6 +18,47 @@ beforeEach(() => { document.body.empty(); });
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('ImageGalleryBlock thumbnails (M96)', () => {
+  it('restores focus to the thumbnail even when the click did not focus it', async () => {
+    const folder = new TFolder();
+    folder.path = 'Pics';
+    folder.children = [png('Pics/a.png')];
+    const app = {
+      vault: { on: () => ({}), getAbstractFileByPath: () => folder, getResourcePath: (f: TFile) => `app://${f.path}` },
+    } as unknown as App;
+    vi.spyOn(imageCache, 'get').mockResolvedValue({ thumbUrl: 'u', fullUrl: 'u', mtime: 1, isBlob: false });
+    const instance: BlockInstance = { id: 'g1', type: 'image-gallery', x: 0, y: 0, w: 3, h: 3, config: { folder: 'Pics', heightMode: 'fixed' } };
+    const block = new ImageGalleryBlock(app, instance, {} as IHomepagePlugin);
+    block.load();
+    const el = document.body.createDiv();
+    await block.render(el);
+    const thumbnail = el.querySelector<HTMLElement>('.gallery-item')!;
+    thumbnail.click();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    expect(document.querySelector('.gallery-lightbox')).toBeNull();
+    expect(document.activeElement === thumbnail).toBe(true);
+    block.unload();
+  });
+
+  it('stops issuing thumbnail requests when the gallery closes', async () => {
+    const folder = new TFolder();
+    folder.path = 'Pics';
+    folder.children = Array.from({ length: 200 }, (_, i) => png(`Pics/${i}.png`));
+    const app = {
+      vault: { on: () => ({}), getAbstractFileByPath: () => folder, getResourcePath: (f: TFile) => `app://${f.path}` },
+    } as unknown as App;
+    const get = vi.spyOn(imageCache, 'get').mockResolvedValue({ thumbUrl: 'u', fullUrl: 'u', mtime: 1, isBlob: false });
+    const instance: BlockInstance = { id: 'g1', type: 'image-gallery', x: 0, y: 0, w: 3, h: 3, config: { folder: 'Pics', heightMode: 'fixed' } };
+    const block = new ImageGalleryBlock(app, instance, {} as IHomepagePlugin);
+    block.load();
+    const rendered = block.render(document.body.createDiv());
+    const started = get.mock.calls.length;
+    block.unload();
+    await rendered;
+
+    expect(started).toBe(6);
+    expect(get).toHaveBeenCalledTimes(started);
+  });
+
   it('does not hold a thumbnail that finishes after the gallery was unloaded', async () => {
     const folder = new TFolder();
     folder.path = 'Pics';

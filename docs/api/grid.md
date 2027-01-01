@@ -1,6 +1,6 @@
 # Grid layer API
 
-This is the interface reference for the layer between the Obsidian view and the blocks. It covers the view shell, `GridLayout` and its helper managers, the edit toolbar and the modals. It describes the code after the X-ray fixes and the review-backlog fixes of 2026-10-10. The bundled GridStack is 14.1.0 (`package.json`: `"gridstack": "^14.1.0"`).
+This is the interface reference for the layer between the Obsidian view and the blocks. It covers the view shell, `GridLayout` and its helper managers, the edit toolbar and the modals. It describes the code after the X-ray fixes and the review-backlog fixes of 2026-10-10. The bundled GridStack is 14.2.0 (`package.json`: `"gridstack": "^14.2.0"`).
 
 Read first:
 - [architecture](../architecture.md), for where this layer sits;
@@ -77,7 +77,7 @@ flowchart TD
   ET -->|"setEditMode, addBlock, setZoom, computeFitZoom, buildLayoutUpdate, cancelPendingPersist"| GL
   HV -->|"onColumnsChange callback calls setColumns"| GL
   ET --> ABM["AddBlockModal (SuggestModal)"]
-  GL --> GS["GridStack 14.1.0"]
+  GL --> GS["GridStack 14.2.0"]
   GL --> SCH["Scheduler"]
   GL --> AH["AutoHeightManager"]
   GL --> RC["ResponsiveColumnsManager"]
@@ -176,7 +176,7 @@ flowchart TD
 | `zoom` | private, `1` | The scale of the last `setZoom`, applied again after every edit-mode render (§3.8, M71). | `:277` |
 | `wheelHold` | private, `null` | The `wheel` listener that holds the scroll during a zoomed drag (§3.8, M26). | `:279` |
 
-The module constants are `COMPACT_EDIT_H = 2` (`:21`), the row height of an auto-height block's edit-mode placeholder, and `SKELETON_MAX_MS = 300` (`:24`), the longest time the loading skeleton covers a block (§3.5).
+The module constants are `COMPACT_EDIT_H = 2` (`:21`), the row height of an automatic card’s placeholder in compact edit mode, and `SKELETON_MAX_MS = 300` (`:24`), the longest time the loading skeleton covers a block (§3.5).
 
 ### 3.2 Public methods
 
@@ -200,7 +200,8 @@ The module constants are `COMPACT_EDIT_H = 2` (`:21`), the row height of an auto
 | `packRows(items, columns, priority, reflow)` | Instance wrapper over `packing.ts::packRows`. All four parameters are required here. | `:113-120` |
 | `holdDerivedPersist()` | Sets `derivedPersistHeld`. Until the next `setEditMode` call, `persistLayoutDebounced()` does nothing, so the positions the grid derives itself (view-mode auto-height measurement and repack) are not saved. `HomepageView` calls it on the grid that redraws a `data.json` synced from another device: measured heights depend on the pane width, and two running devices would otherwise keep rewriting and reloading each other's layout. | `:727-729` |
 | `persistLayoutDebounced()` | Returns while `derivedPersistHeld` is set; otherwise calls `persister.persistDebounced()`. | `:732-735` |
-| `repackGridNodes()` | Calls `persister.repackGridNodes(...)` with non-reflow `packRows`. | `:741-745` |
+| `repackGridNodes()` | In compact layouts, calls `persister.repackGridNodes(...)` within the automatic height batch. | `:738-744` |
+| `readGridPositions(blocks)` | Merges live geometry into the remaining blocks after removal using `LayoutPersister` (§7). | `:698-701` |
 
 The private methods are:
 
@@ -248,14 +249,14 @@ The private methods are:
    - `id`, `x`, `y`;
    - `w: Math.min(instance.w, columns)` and `maxW: columns`;
    - `h`:
-     - `COMPACT_EDIT_H` when `editMode && shouldAutoHeight(instance)`;
+     - `COMPACT_EDIT_H` when `editMode && plugin.layout.compactLayout && shouldAutoHeight(instance)`,
      - otherwise `renderH`: in view mode `viewModeHeight(instance)`, which is 1 for a collapsed block that `isCollapsible` (stored collapsed, and its type draws a header) with a visible title, `_expandedH` (when that is a positive number) for any other block stored `collapsed`, which never renders collapsed (a hidden title, or Clock, Greeting, Spacer), and `instance.h` otherwise (`src/grid/CollapseToggle.ts:33-38`). In edit mode a collapsed block with a visible title keeps `instance.h` (`:430-433`).
    - no `sizeToContent` (deliberately omitted, `:441-443`), no `minW` and no `minH`.
-3. When `editMode || plugin.layout.compactLayout`, runs `packRows(items, columns, plugin.activeLayoutPriority())` (`:451-453`). It mutates the item copies only, never the `BlockInstance`s.
+3. When `plugin.layout.compactLayout` is enabled, `packRows(items, columns, plugin.activeLayoutPriority())` mutates only widget copies (`:444-447`). Free placement keeps saved gaps in both view and edit mode.
 4. Sets `effectiveColumns = columns` and toggles `hp-single-column` for `columns === 1 && !editMode` (`:455-458`). The class's flex layout pins a dragged item to the top, so in edit mode every drag was saved as "move to top"; a one-column editor now keeps GridStack's own positioning (M25).
 5. Runs `new GridStack(gridEl, options)` (options below, `:460-474`): the constructor, not `GridStack.init`, which is typed `GridStack | null` (null without a document), and teardown's `destroy()` already removes the element's previous grid. Then it calls `disableGridStackDomSort(gridStack)` and `gridStack.load(items)` (`:475-477`). GridStack's own sort (since 13.1) re-appends every item after a layout change, and without `moveBefore` (Safari, iOS, Chromium before 133, so Obsidian 1.8.x) that reloads each iframe (M78). The cost is that GridStack no longer keeps the DOM order equal to the visual order between renders, so Tab and print follow the order of the last `render()`. The hook is GridStack's internal `_sortDom`: `disableGridStackDomSort` logs a `console.warn` and changes nothing when the grid has no such method, and the DOM-order test in `tests/grid/GridLayout.render.test.ts` fails if it stops working.
 6. Calls `mountBlock(instance, i, isInitial)` for each block (`:481-483`).
-7. When `columns === 1`, sorts the `.grid-stack-item` children by node `y`, then `x`, and applies that order with `orderChildren` (`:487-495`). `orderChildren(parent, ordered)` (`src/grid/domOrder.ts`) keeps a longest run of items already in order where it is and moves only the others with `insertBefore`: re-appending every item reloaded each iframe inside it, restarting a playing video (M78).
+7. When `columns === 1`, sort grid items by node `y`, then `x`. `orderChildren` (`src/grid/domOrder.ts`) keeps a longest increasing subsequence in place. It uses `moveBefore` where available so the moved item keeps focus and iframe state. The `insertBefore` fallback can reset state in moved items (M78).
 8. Registers the GridStack events `dragstart`, `dragstop` and `resizestop` (§14) (`:504-519`).
 9. Calls `responsiveColumns.setup(viewEl, columns)`, where `viewEl` is `gridEl.closest('.homepage-view')` when that is an `HTMLElement`, else `null` (`:521-522`).
 10. If `lastAddedBlockId` is set, clears it, adds `block-just-added` to that item's wrapper with a one-shot `animationend` listener that removes it again (left on, the highlight replayed each time the tab was shown, M75), and calls `scrollIntoView({ behavior: 'smooth', block: 'nearest' })` (`:525-538`).
@@ -306,12 +307,11 @@ GridStack compensates for the zoom `transform` itself (`:497-498`).
 2. Clears `derivedPersistHeld`: a deliberate mode switch saves measured positions as usual again (`:217-218`).
 3. **Entering, with a `sync` timeout pending:** cancels it and runs `tryPersist('entering edit mode')`. A pending view-mode persist then runs against the view-mode columns before they are forced to canonical (`:223-226`).
 4. **`flushInFlight && editMode && gridStack && phase === Ready`:** runs `tryPersist('edit-mode exit')` (`:235-237`). This is also true when entering, if the grid was already in edit mode. **Discard must pass `flushInFlight = false`**, or the flush would re-persist the positions being discarded (`:231-234`).
-5. **Exiting without `skipRepack`:** computes `repackEditLayout(activeBlocks(), canonicalColumns, activeLayoutPriority())`, then `onLayoutChange(buildLayoutUpdate(repacked))` (`:238-247`).
+5. Exiting a compact layout with `skipRepack` off applies `repackEditLayout(activeBlocks(), canonicalColumns, activeLayoutPriority())` and emits the result (`:238-247`).
 6. Sets `this.editMode = enabled`. On entry, forces `effectiveColumns = canonicalColumns` (`:250-255`).
-7. Calls `gridStack?.setStatic(!enabled || inPopout())` (`:256-258`). In a pop-out window the grid stays static in edit mode too: GridStack binds its pointer listeners to the main window's document, so drag and resize do not work there and could leave its drag state stuck for the main window (M29, `:198-205`).
-8. **Entering in a pop-out window:** a Notice says that dragging and resizing don't work in a pop-out window and that the arrow buttons on each block reorder them (`:259-261`). Move up/down, duplicate, settings and remove keep working.
-9. Calls `render(activeBlocks(), activeColumns())` directly. This deliberately bypasses the `hasUnsavedInlineState` guard in `rerender()` (`:262-269`).
-10. On exit, calls `setZoom(1)` (`:270-273`).
+7. In a pop-out window a Notice directs users to the arrow buttons for reordering. GridStack binds pointer events to the main document, so dragging and resizing stay disabled there (M29, `:256-258`).
+8. Calls `render(activeBlocks(), activeColumns())` directly, bypassing the `hasUnsavedInlineState` guard in `rerender()` (`:259-266`). The new grid sets `staticGrid: !editMode || inPopout()` during construction (`:461`). The previous grid needs no drag or resize handles.
+9. On exit, calls `setZoom(1)` (`:267-270`).
 
 ### 3.7 `setColumns`, `addBlock`, `rerender`
 
@@ -472,10 +472,10 @@ Each helper declares a narrow host interface. `GridLayout` satisfies each one st
 | `AutoHeightHost` | readonly `scheduler`, `phase`, `gridStack`, `effectiveColumns`; `repackGridNodes()`, `persistLayoutDebounced()` | `src/grid/AutoHeight.ts:20-27` |
 | `LayoutPersisterHost` | readonly `gridStack`, `phase`, `plugin`, `effectiveColumns`, `canonicalColumns`, `editMode`, `scheduler`; `shouldAutoHeight(i)`, `buildLayoutUpdate(blocks, extra?)`, `emitLayout(layout)` | `src/grid/LayoutPersister.ts:11-23` |
 | `ResponsiveColumnsHost` | readonly `scheduler`, `plugin`, `gridEl`, `phase`, `gridStack`, `editMode`; **writable** `effectiveColumns`, `canonicalColumns`; `shouldAutoHeight(i)`, `requestAutoHeight(gsEl, i)`, `clearPendingResizes()`, `packRows(items, columns, priority, reflow)` | `src/grid/ResponsiveColumns.ts:15-33` |
-| `EditHandleBarHost` | readonly `app`, `plugin`, `gridStack`, `gridEl`, `blocks`; `buildLayoutUpdate`, `emitLayout`, `triggerRerender()`, `setLastAddedBlockId(id)`, `shouldAutoHeight(i)` | `src/grid/EditHandleBar.ts:16-30` |
-| `CollapseToggleHost` | readonly `editMode`, `gridStack`, `plugin`; `buildLayoutUpdate` | `src/grid/CollapseToggle.ts:10-15` |
+| `EditHandleBarHost` | readonly `app`, `plugin`, `gridStack`, `gridEl`, `blocks`; `buildLayoutUpdate`, `emitLayout`, `triggerRerender()`, `setLastAddedBlockId(id)`, `readGridPositions(blocks)` | `src/grid/EditHandleBar.ts:16-30` |
+| `CollapseToggleHost` | readonly `editMode`, `gridStack`, `plugin`, `shouldAutoHeight(i)`, `requestAutoHeight(gsEl, i)`, `buildLayoutUpdate` | `src/grid/CollapseToggle.ts:10-17` |
 
-`ResponsiveColumnsManager` is the only helper that assigns host fields: it sets `effectiveColumns` and `canonicalColumns`. `EditHandleBar` mutates host state in one other way: on a confirmed remove it deletes the block's entry from the `host.blocks` map (`src/grid/EditHandleBar.ts:167-171`).
+`ResponsiveColumnsManager` is the only helper that assigns host fields: it sets `effectiveColumns` and `canonicalColumns`. `EditHandleBar` mutates host state in one other way: on a confirmed remove it deletes the block's entry from the `host.blocks` map (`src/grid/EditHandleBar.ts:155-159`).
 
 ---
 
@@ -488,28 +488,18 @@ Each helper declares a narrow host interface. `GridLayout` satisfies each one st
 | `constructor(host: AutoHeightHost)` | | `:46` |
 | `request(gsEl, instance)` | Stores `pending[instance.id] = { gsEl, instance }` (the latest request per block wins) and schedules the `autoHeight` rAF. | `:54-57` |
 | `clearPending()` | Empties the queue. | `:49-51` |
-| `runBatch()` (private) | See below. | `:59-90` |
-| `measureAndResize(gsEl, instance)` (private) | Returns `true` if the row count changed. | `:96-160` |
+| `runBatch()` (private) | Reads all eligible cards before applying any height changes. | `:59-113` |
+| `rowsFor(gridStack, wrapper, contentH, headerH)` (private) | Calculates the required number of rows. | `:115-132` |
 
 **`runBatch()`**:
 
 1. Returns if the phase is `Destroyed` or there is no grid.
 2. If `effectiveColumns === 1`, clears the queue and returns. In single-column mode the CSS flex layout sizes the blocks (`:66-69`).
-3. Snapshots and clears the queue (`:71-72`). The grid stays static: GridStack's `update()`, `batchUpdate()` and `compact()` do not read `staticGrid` (`:74-76`). Lifting it for each batch built a drag and a resize object, with three resize handles, for every item.
-4. Calls `measureAndResize` for each entry (`:77-80`). If any row count changed, calls `host.repackGridNodes()` and then `host.persistLayoutDebounced()`. This repack runs whatever `compactLayout` is set to (`:82-89`).
+3. Snapshots and clears the queue. Skips disconnected or collapsed items and those missing `[data-auto-height-content]` or `.block-header-zone` (`:71-85`).
+4. Adds `hp-no-transition` and `hp-auto-rows` to all eligible content containers (`styles.css:3942-3943`). Reads each content and header height, skipping nonpositive content heights. A `finally` block restores the rows and forces one shared reflow before enabling transitions again (`:87-103`).
+5. If any row count changed, one `batchUpdate` applies the changes and, for compact layouts, repacks the rows. The grid stays static. The manager then requests one debounced persist (`:104-113`).
 
-**`measureAndResize`** skips (returns `false`) when:
-- the element is disconnected;
-- the wrapper has `block-collapsed` (`:105-106`);
-- `[data-auto-height-content]` or `.block-header-zone` is missing (`:108-110`);
-- the measured content height is `<= 0` (`:133`).
-
-Otherwise it measures:
-1. It adds `hp-no-transition` and `hp-auto-rows` (`grid-template-rows: max-content !important`, `styles.css:3942-3943`) to `.block-content`.
-2. It reads the `offsetHeight` of the content element and of the header zone.
-3. It removes the classes and forces a reflow (`:117-131`).
-
-It then computes the row count (`:135-151`):
+`rowsFor()` uses the computed wrapper styles to calculate these values (`:115-132`).
 
 ```
 pad    = wrapper paddingTop + paddingBottom   (24 without a wrapper)
@@ -520,7 +510,7 @@ totalH = headerH + pad + contentH + gap * gapCount + margin * 2 + 4   // 4 = SAF
 rows   = max(1, ceil(totalH / gridStack.getCellHeight()))
 ```
 
-It compares `rows` with `node.h ?? instance.h`. When they differ, it calls `gridStack.update(gsEl, { h: rows })` (`:153-158`).
+Only cards whose `rows` differ from `node.h ?? instance.h` receive `gridStack.update(gsEl, { h: rows })` (`:93-107`).
 
 In edit mode, CSS hides the `s` and `se` resize handles of `.is-auto-height` items (`styles.css:2673-2676`), so these blocks resize horizontally only.
 
@@ -535,10 +525,11 @@ In edit mode, CSS hides the `s` and `se` resize handles of `.is-auto-height` ite
 | Listener | On the `.grid-stack-item` (`gsEl`) of auto-height blocks, view mode only, added in `mountBlock` (`src/GridLayout.ts:599-606`). The event reaches it by bubbling from the content element. |
 | Listener behaviour | Re-reads the live instance from `activeBlocks()` and re-checks `shouldAutoHeight(live)`. When both hold, calls `requestAutoHeight(gsEl, live)`. |
 
-Measurements are also queued without the event:
-- by `mountBlock` after the first render (`src/GridLayout.ts:629,639`); a render that returns a promise is measured once it resolves, which is why `StaticTextBlock.render` returns the promise of its Markdown render (M34);
-- by `ResponsiveColumnsManager.restoreCanonicalLayout` (`src/grid/ResponsiveColumns.ts:172`);
-- by `ResponsiveColumnsManager.packForNarrowLayout` when the new count is above 1 (`src/grid/ResponsiveColumns.ts:196-202`).
+Three paths also queue measurements directly.
+
+- `mountBlock` after the first synchronous render or when an asynchronous render resolves (`src/GridLayout.ts:620-633`).
+- `ResponsiveColumnsManager.projectLayout` after a change to two or more columns (`src/grid/ResponsiveColumns.ts:171-178`).
+- `attachCollapseToggle` when an automatic card reopens (`src/grid/CollapseToggle.ts:84-94`).
 
 ```mermaid
 sequenceDiagram
@@ -551,10 +542,14 @@ sequenceDiagram
   L->>L: live = activeBlocks().find(id), shouldAutoHeight(live)
   L->>AH: request(gsEl, live)
   AH->>AH: scheduler.raf autoHeight
-  Note over AH: next frame, runBatch()
-  AH->>GS: update(gsEl, h = rows) for each changed block
-  AH->>GL: repackGridNodes() if any changed
-  AH->>GL: persistLayoutDebounced(), sync timeout 50 ms
+  Note over AH: next frame, measure all eligible cards
+  opt any height changed
+    AH->>GS: batchUpdate()
+    AH->>GS: update each changed height
+    AH->>GL: repackGridNodes() in compact layouts
+    AH->>GS: batchUpdate(false)
+    AH->>GL: persistLayoutDebounced(), sync timeout 50 ms
+  end
 ```
 
 ---
@@ -563,37 +558,38 @@ sequenceDiagram
 
 `src/grid/LayoutPersister.ts::LayoutPersister`, `constructor(host: LayoutPersisterHost)`.
 
-**`persist()`** (`:57-123`):
+**`persist()`** calls `readGridPositions(activeBlocks())` in phase `Ready` and emits only when the returned array differs (`:58-63`). The removal handler uses the same reader with the surviving blocks and emits even if only membership changed.
 
-1. Requires a `gridStack` and phase `Ready` (`:59`).
-2. Computes `isResponsive = effectiveColumns !== canonicalColumns` (`:69`). In edit mode this is always false, because edit mode keeps effective equal to canonical (§3.6, §8).
-3. Fast skip: returns when `isResponsive` holds and every active block is auto-height (`:73-75`).
-4. Builds `posMap` from `gridStack.getGridItems()`, keyed by `gs-id` (`:77-92`):
+**`readGridPositions(blocks)`** (`:66-132`)
+
+1. Returns the input if no grid or no blocks remain.
+2. Checks `isResponsive()`. Edit mode always uses the canonical columns (§3.6, §8).
+3. Skips the DOM traversal if the pane is narrow and every block has automatic height.
+4. Builds `posMap` from `gridStack.getGridItems()`, keyed by `gs-id` (`:86-101`).
    - `w = min(node.w ?? 1, effectiveColumns)`
    - `x = min(node.x ?? 0, max(0, effectiveColumns - w))`
    - `y = node.y ?? 0`
    - `h = node.h ?? 1`
-5. Diffs `posMap` against the active blocks (below), and writes nothing when no block changed (`:100-108`). A block missing from `posMap` is left unchanged.
-6. Emits `host.emitLayout(host.buildLayoutUpdate(newBlocks))` (`:122`).
+5. Returns the input array if no stored field changed. Otherwise maps the blocks using the following rules. Missing nodes leave their blocks unchanged (`:103-131`).
 
 A block **keeps its stored `h`** (`keepH`) when it is auto-height, or when its node does not show the stored height. The module-private `nodeShowsStoredHeight(b, editMode)` (`:31-34`) is `true` for an expanded block, and for a collapsed block only in edit mode with a visible title. Everywhere else a collapsed block is drawn at `viewModeHeight` (one row, or `_expandedH` with a hidden title), and writing that node height back would overwrite the expanded `h`.
 
 | Mode | Block kind | Counts as changed when | Fields written | Cite |
 |---|---|---|---|---|
-| responsive | `keepH` (auto-height, or collapsed outside edit mode) | never | none | `:104`, `:114-117` |
-| responsive | other (fixed-height) | `b.h !== pos.h` | `h` | `:104`, `:114-117` |
-| canonical | `keepH` | `x`, `y` or `w` differ | `x`, `y`, `w` (never `h`) | `:105`, `:118` |
-| canonical | other (fixed-height) | any of `x`, `y`, `w`, `h` differ | `x`, `y`, `w`, `h` | `:106`, `:118` |
+| responsive | `keepH` (auto-height, or collapsed outside edit mode) | never | none | `:113`, `:123-126` |
+| responsive | other (fixed-height) | `b.h !== pos.h` | `h` | `:113`, `:123-126` |
+| canonical | `keepH` | `x`, `y` or `w` differ | `x`, `y`, `w` (never `h`) | `:114`, `:127-130` |
+| canonical | other (fixed-height) | any of `x`, `y`, `w`, `h` differ | `x`, `y`, `w`, `h` | `:115`, `:127-130` |
 
-A collapsed fixed-height block resized in edit mode, where it is drawn at its stored height, has its new `h` saved.
+Resizing a collapsed fixed-height card in edit mode writes the new height to both `h` and `_expandedH` so the card reopens at that height (`:128-130`).
 
 Other members:
 
 | Member | Behaviour | Cite |
 |---|---|---|
-| `persistDebounced()` | Schedules the `sync` timeout (50 ms), which calls `persist()` unless the phase is `Destroyed`. `GridLayout.persistLayoutDebounced` skips it while `derivedPersistHeld` is set (§3.2). | `:130-134` |
-| `repackGridNodes(packRows)` | Collects `{ el, x, y, w, h }` from the GridStack nodes and calls `packRows(items, effectiveColumns, activeLayoutPriority())`. Inside `batchUpdate()`, it applies **only `y`** through `gridStack.update(el, { y })`. | `:146-161` |
-| `isResponsive()` | `effectiveColumns !== canonicalColumns`. **It has no caller** in `src/` or `tests/`. | `:137-139` |
+| `persistDebounced()` | Schedules the `sync` timeout (50 ms), which calls `persist()` unless the phase is `Destroyed`. `GridLayout.persistLayoutDebounced` skips it while `derivedPersistHeld` is set (§3.2). | `:140-144` |
+| `repackGridNodes(packRows)` | Runs `packRows` over live nodes within the open GridStack batch. Only nodes whose `y` differs receive an update. | `:155-168` |
+| `isResponsive()` | Tests `effectiveColumns !== canonicalColumns` for `readGridPositions()`. | `:147-149` |
 
 Callers of `persist()`:
 
@@ -604,7 +600,7 @@ Callers of `persist()`:
 | Edit-mode exit, via `tryPersist` | `src/GridLayout.ts:236` |
 | Column change, via `tryPersist` | `src/GridLayout.ts:313` |
 | Teardown flush, via `tryPersist` | `src/GridLayout.ts:393` |
-| The debounced path from `AutoHeightManager` | `src/grid/AutoHeight.ts:88` |
+| The debounced path from `AutoHeightManager` | `src/grid/AutoHeight.ts:112` |
 
 ---
 
@@ -640,16 +636,17 @@ The width measured is that of the `.homepage-view` element (`src/GridLayout.ts:5
 
 1. Sets `effectiveColumns = next`.
 2. Cancels the `autoHeight` rAF and the `sync` timeout, and clears the pending auto-height requests.
-3. Turns GridStack's animation off (`setAnimation(false)`), so no width is still in its 0.3 s transition when the auto-height requests of `restoreCanonicalLayout` are measured on the next frame (`:118-123`).
+3. Disables GridStack animation so next-frame measurements see the final width (`:118-123`).
 4. Toggles `hp-single-column` for `next === 1`.
 5. Calls `gridStack.column(next, 'none')`.
-6. Calls `restoreCanonicalLayout` when `next === canonicalColumns`, otherwise `packForNarrowLayout`.
+6. Calls `projectLayout(gridStack, next)`. Cards are matched by ID. Every breakpoint starts from saved `x`, `y` and `w`. Fixed cards use `viewModeHeight` and automatic cards retain their measured height until the next measurement.
 7. In `finally`: reads `gridEl.offsetWidth`, which commits the new geometry with no transition, then restores the previous animation setting (`:138-145`).
 
 | Path | Behaviour | Cite |
 |---|---|---|
-| `restoreCanonicalLayout` | Inside `batchUpdate`, sets each item to its saved `x`, `y`, `w: min(b.w, next)` and `maxW: next`. Fixed-height blocks also get `h: viewModeHeight(b)`. It then calls `requestAutoHeight` for each auto-height block. | `:154-173` |
-| `packForNarrowLayout` | Clamps `w` and `x` from the live nodes and runs `packRows(…, reflow = true)`. Inside `batchUpdate`, it applies `w`, `x`, `y` and `maxW`. When `next > 1` it then calls `requestAutoHeight` for each auto-height block, at the new width: `apply()` has cancelled the measurements queued before the change. One column needs none, because CSS sizes the blocks. When `next === 1` it puts the DOM in `(y, x)` order with `orderChildren`, which moves only the items out of place (M78, §3.4). | `:176-210` |
+| Canonical width | Reuses saved coordinates. With `compactLayout` on, applies the same row grouping as the initial render. | `:145-160` |
+| Narrow pane | Clamps widths to `next` and runs greedy `packRows(…, reflow = true)` in saved reading order. | `:145-160` |
+| Both paths | Applies geometry and `maxW` in one batch. At two or more columns, queues fresh automatic measurements. In one column, `orderChildren` aligns the DOM with the packed order (M78, §3.4). | `:162-185` |
 
 In single-column mode, CSS turns the grid into a flex column and overrides GridStack's inline `top`, `left`, `width` and `height` with `!important` (`styles.css:3104-3142`). While the pane is narrowed, a view-mode persist writes only fixed-height `h` values (§7).
 
@@ -673,10 +670,10 @@ In single-column mode, CSS turns the grid into a flex column and overrides GridS
 
 | Caller | Mode | Cite |
 |---|---|---|
-| `initGridStack` (edit mode, or `compactLayout`) | row groups, on the widget items | `src/GridLayout.ts:451` |
-| `GridLayout.repackGridNodes`, reached from `AutoHeightManager` | row groups, on the live nodes; only `y` is applied | `src/GridLayout.ts:741-745` |
-| `ResponsiveColumnsManager.packForNarrowLayout` | greedy (`reflow = true`) | `src/grid/ResponsiveColumns.ts:185` |
-| `setEditMode` exit, through `repackEditLayout` | row groups, on the `BlockInstance`s | `src/GridLayout.ts:241` |
+| `initGridStack` with `compactLayout` | row groups on widget copies | `src/GridLayout.ts:444-447` |
+| `GridLayout.repackGridNodes` with `compactLayout` | row groups on live nodes, applying only changed `y` values | `src/GridLayout.ts:738-744` |
+| `ResponsiveColumnsManager.projectLayout` | greedy on narrower layouts, row groups on compact layouts at canonical width | `src/grid/ResponsiveColumns.ts:157-160` |
+| `setEditMode` exit through `repackEditLayout` with `compactLayout` | row groups on copies of the saved blocks | `src/GridLayout.ts:238-247` |
 | `fitBlocksToColumns` (Copy to mobile, a mobile Reset) | greedy (`reflow = true`), on `structuredClone` copies of the blocks | `src/utils/layoutReset.ts:36-40` |
 
 ---
@@ -730,8 +727,8 @@ The header zone is built without a role or a Tab stop (`:38-41`). `BaseBlock.ren
 | No header | The handler also returns when the zone has no `role="button"`, that is, when `BaseBlock.renderHeader` drew no header in it (§10). A block that shows no header is never collapsed: nothing would be left to expand it (M49). | `:64` |
 | DOM | Flips `block-collapsed` on the wrapper and `is-collapsed` on the chevron, and updates `aria-expanded`. A collapsed block always shows its chevron, with or without hover highlight (M79, CSS). | `:65-68` |
 | Collapse | Reads `liveH = gsNode.h ?? instance.h`, calls `gridStack.update(gsEl, { h: 1 })`, and writes `{ collapsed: true, _expandedH: liveH }`. **The stored `h` is not changed**; view mode draws a collapsed block one row high anyway (`viewModeHeight`, `:33-38`). | `:74-80` |
-| Expand | Reads `origH` from the live block's `_expandedH` when that is a number `>= 1`, falling back to `instance.h`. Calls `update(gsEl, { h: origH })` and writes `{ collapsed: false, h: origH }`. `_expandedH` is left in place. Load and import already keep only a finite `_expandedH >= 1`, rounded (`src/validation.ts:322-326`). | `:79-85` |
-| Save | `void host.plugin.saveLayout(host.buildLayoutUpdate(newBlocks))`, not `emitLayout`. It requests no auto-height measurement after expanding. | `:92` |
+| Expand | Restores `_expandedH` or falls back to the current `h`. Fixed cards store the restored `h`. Automatic cards keep their stored `h` and request a new measurement. Both write `collapsed: false`. | `:83-95` |
+| Save | `void host.plugin.saveLayout(host.buildLayoutUpdate(newBlocks))` | `:97` |
 
 A block with `_showTitle === false`, and a Clock, Greeting or Spacer, never renders collapsed (`isCollapsible`, `src/grid/BlockWrapper.ts:25`). Its header zone collapses to height 0 through `hp-header-empty` (`styles.css:2540-2546`), and since no header is drawn it is neither a Tab stop nor a toggle.
 
@@ -748,7 +745,7 @@ A block with `_showTitle === false`, and a Clock, Greeting or Spacer, never rend
 | `button.block-move-down-btn` | `chevron-down` | "Move block down" | `swapWithNeighbor(host, instance, 'down')` | `:65-71` |
 | `button.block-duplicate-btn` | `copy` | "Duplicate block" | Duplicate | `:74-91` |
 | `button.block-settings-btn` | `settings` | "Block settings" | Settings | `:94-135` |
-| `button.block-remove-btn` | `x` | "Remove block" | Remove | `:138-208` |
+| `button.block-remove-btn` | `x` | "Remove block" | Remove | `:129-171` |
 
 **Duplicate** (`:79-90`):
 1. Reads `current` from `activeBlocks()`. Returns when it is gone, or when `canAddBlock(activeBlocks())` is false: at 100 blocks a Notice says so and nothing is added (M8, `:81`).
@@ -756,28 +753,24 @@ A block with `_showTitle === false`, and a Clock, Greeting or Spacer, never rend
 3. Appends the clone, calls `setLastAddedBlockId`, emits and re-renders.
 
 **Settings** (`:97-135`):
-1. Requires a `host.blocks` entry.
-2. In edit mode `entry.block` is `null`, so it creates a temporary block with `factory.create(app, instance, plugin)`. The temporary block is built from the render-time `instance` and is never `load()`ed.
-3. Opens `new BlockSettingsModal(app, instance, block, cfg => { teardownTempBlock(); onSave(cfg); })`.
-4. `onSave` **replaces the whole config**: `activeBlocks().map(b => b.id === id ? { ...b, config } : b)`, then emits and re-renders (`:101-107`).
-5. `modal.onClose` is wrapped so the temporary block is also unloaded on Cancel, Esc or X (`:117-133`).
+1. Read the block by ID from `activeBlocks()` and verify the grid still owns its entry.
+2. Load a temporary block for the modal when editing a placeholder. Unload it whenever the modal closes.
+3. On Save, `mergeSettings` compares the draft with the config at open and applies edited fields to the latest block. A missing block, replaced entry or conflicting edit keeps the draft open with a Notice. The key, provider and key binding are checked together.
+4. Emit the merged layout and re-render after a successful merge.
 
-**Remove** (`:141-208`):
+**Remove** (`:129-171`)
 1. A `data-remove-pending` attribute stops a second click from opening a second confirm while one is open.
 2. The confirm label is the trimmed `_titleLabel`, falling back to **`instance.type`**.
 3. On confirm:
    1. Clears the flag.
-   2. Inside `batchUpdate()`, calls `removeWidget(gsItem)` and then `compact()`; `batchUpdate(false)` runs in `finally`.
+   2. Runs `removeWidget(gsItem)` in a batch. It calls `compact()` only when `compactLayout` is enabled. A `finally` block closes the batch.
    3. Unloads the block's entry and deletes it from `host.blocks`.
-4. Then one of three writes:
-   - **No block remains:** emits `[]` and re-renders into the empty state.
-   - **No GridStack:** emits the remaining blocks.
-   - **Otherwise:** builds `posMap` from the GridStack nodes (unclamped). It writes `x`, `y`, `w` for auto-height blocks and all four fields for fixed ones, and emits **without re-rendering**.
+4. Passes the remaining blocks to `readGridPositions` (§7), emits the resulting layout and re-renders only if no blocks remain.
 5. `onClose` is wrapped to clear the pending flag on cancel.
 
-**`swapWithNeighbor(host, instance, direction)`** (`:224-254`) is module-private:
+**`swapWithNeighbor(host, instance, direction)`** (`:205-230`) is module-private:
 1. The neighbour is the nearest block before (`'up'`) or after (`'down'`) in `(y, x)` reading order among the active blocks.
-2. The two blocks swap `x` and `y`. Each new `x` is clamped to `max(0, activeColumns() - w)`. `w` and `h` are not swapped.
+2. A same-row swap preserves the two outer edges and the gap between the cards. A cross-row swap exchanges origins and clamps each `x` to fit. A running bottom for each column pushes colliding cards down before saving.
 3. It emits and re-renders. The re-render keeps the view's scroll position and gives the focus back to the same button of the moved block (§3.3), so repeated Move up/down presses follow the block. In a pop-out window, where the grid stays static, these buttons are the way to reorder (§3.6).
 
 ---
@@ -915,14 +908,14 @@ When a block is picked in the Add Block modal:
 
 ### 16.1 BlockSettingsModal
 
-`src/modals/BlockSettingsModal.ts::BlockSettingsModal extends Modal`, `constructor(app, instance: BlockInstance, block: BaseBlock, onSave: (config: Record<string, unknown>) => void)` (`:40-47`). Its only caller is `EditHandleBar` (§12).
+`src/modals/BlockSettingsModal.ts::BlockSettingsModal extends Modal`, `constructor(app, instance: BlockInstance, block: BaseBlock, onSave: (config: Record<string, unknown>) => boolean | void)` (`:40-47`). Its only caller is `EditHandleBar` (§12).
 
 **`onOpen()`** (`:49-124`):
 
 1. Adds the class `hp-block-settings-modal`. The stylesheet declares the `--hp-*` tokens on this class too, so the preview card, which sits outside `.homepage-view`, shows padding and elevation (M103).
-2. Sets `draft = structuredClone(instance.config)`, from the **render-time** `instance`.
+2. Sets `draft = structuredClone(instance.config)` using the block read at modal open.
 3. Sets `blockTitle` to the title the block draws by default, `blockTitle(type)` from `src/blockMeta.ts`: `''` for Clock, Greeting and Spacer, which draw no header (M104). `defaultTitle` is that title, else `factory.displayName`, else `type` (`:57-58`).
-4. `accentDirty` starts true when `_accentColor` is a non-empty string. `gradDirty` starts true when both `_gradientStart` and `_gradientEnd` match `HEX_COLOR_RE` (`/^#[0-9a-fA-F]{6}$/`, `src/utils/blockStyling.ts:8`).
+4. `gradDirty` starts true when both `_gradientStart` and `_gradientEnd` match `HEX_COLOR_RE` (`/^#[0-9a-fA-F]{6}$/`, `src/utils/blockStyling.ts:8`).
 5. Renders the heading "Block settings — `<defaultTitle>`".
 6. Renders a live preview, `div.settings-preview-card.homepage-block-wrapper`. `refreshPreview` (`:78-91`):
    - applies the label (not trimmed) and the emoji;
@@ -952,7 +945,7 @@ Shared `_` keys. The slider bounds come from `STYLE_RANGES` (`src/utils/blockSty
 | Body | `_gradientStart`, `_gradientEnd` | colour pickers; a change sets `gradDirty`. While the gradient is not yet dirty, a change to one colour also writes the colour the other picker shows, so one changed colour saves the gradient the preview shows (M105) | seeds `#667eea`, `#764ba2` | — | `:257-281` |
 | Body | `_gradientAngle` | slider | 0–360, step 15 | 135 | `:283-290` |
 | Body | — | "Clear gradient": resets the pickers to their seeds first, then sets both colours to `''` and `gradDirty = false`. In the old order the pickers' `setValue` fired `onChange`, which wrote the seeds back and set `gradDirty`, so a cleared gradient was saved (M10) | | | `:292-304` |
-| Card | `_accentColor` | colour picker plus an `x` button "Clear accent color", which resets the picker to `#888888` before it sets `''` and `accentDirty = false` (M10, as for the gradient); 11 `button.accent-preset-swatch` (`type="button"`, `aria-label="Accent <hex>"`, `--hp-swatch-bg`) | picker default `#888888` | `''` | `:311-346` |
+| Card | `_accentColor` | colour picker plus an `x` button "Clear accent color", which resets the picker to `#888888` before it sets `''` (M10, as for the gradient); 11 `button.accent-preset-swatch` (`type="button"`, `aria-label="Accent <hex>"`, `--hp-swatch-bg`) | picker default `#888888` | `''` | `:311-346` |
 | Card | `_accentIntensity` | slider, plus an extra `input` listener on `sliderEl` | 5–100, step 5 | 15 | `:348-360` |
 | Card | `_showBorder` | toggle | on unless `=== false` | on | `:364-370` |
 | Card | `_borderWidth` | slider | 0–4, step 1 | 0 | `:372-380` |
@@ -968,7 +961,7 @@ The preset colours are `#c0392b #e67e22 #f1c40f #ffef3a #27ae60 #16a085 #2980b9 
 
 | Action | Behaviour | Cite |
 |---|---|---|
-| Save | `commit()`: sets `_accentColor = ''` if not `accentDirty`, and `_gradientStart = _gradientEnd = ''` if not `gradDirty`. Then calls `onSave(draft)` and `close()`. Save therefore always writes these keys. An accent that was a non-empty string at open is kept even if untouched. The gradient pair is written as `''` unless both colours were 6-digit hex at open or a gradient picker was changed, so a lone start or end colour is cleared even if untouched. | `:431-436` |
+| Save | `commit()` sends the draft to `onSave`. A `false` result keeps the modal open. Untouched colours keep their original values, including absent fields. | `BlockSettingsModal.commit` |
 | Cancel | `close()`. The draft is dropped. | `:120` |
 | `onClose()` | Empties `contentEl`. | `:438` |
 
@@ -1023,7 +1016,7 @@ Step-by-step narratives are in [flows](../flows.md). This table lists what each 
 | Snapshot | `structuredClone(activeBlocks())` and `activeColumns()`, taken after `setEditMode(true)` | cleared | blocks and columns restored through `buildLayoutUpdate`, saved | lost |
 | Pending `sync` | flushed (`GridLayout.ts:223-226`) | — | cancelled (`cancelPendingPersist`) | flushed by `teardown` if `Ready` |
 | Live GridStack positions | — | flushed (`:235-237`) | **not** flushed (`flushInFlight = false`) | not flushed |
-| Repack | — | `repackEditLayout` with the real `h`, emitted (`:238-247`) | skipped (`skipRepack = true`) | none |
+| Repack | — | `repackEditLayout` for compact layouts with the real `h`, emitted (`:238-247`) | skipped (`skipRepack = true`) | none |
 | Columns | effective forced to canonical | the view re-derives them from the pane width (§8) | the session's starting count restored, then as Done | — |
 | Zoom | fit zoom in a rAF (`EditToolbar.ts:77-81`), none in single column; kept across edit-mode re-renders | `setZoom(1)` | `setZoom(1)` | — |
 | Toolbar | visible, not `inert` | `inert` again | `inert` again | removed |
@@ -1053,9 +1046,7 @@ Other layout-level fields (startup and display settings, `layoutPriority`, the o
 
 | Claim | Code |
 |---|---|
-| Lists `swapWithNeighbor` among the `EditHandleBar.ts` exports. | It is module-private (`src/grid/EditHandleBar.ts:224`). |
-| Block Settings Flow: "Save replaces the block's whole config with the draft". | True, but incomplete. `commit()` also forces `_accentColor` and/or the gradient keys to `''` when they were not "dirty" (`src/modals/BlockSettingsModal.ts:432-433`). The draft starts from the render-time `instance.config` (`:54`). |
-| `compactLayout`: "AutoHeightManager still row-packs and persists every block after an auto-height change". | The repack happens only when a measurement changed a row count (`src/grid/AutoHeight.ts:88-88`) and never in single-column mode (`:66-69`). In a narrowed pane the persist writes only fixed-height `h` (`src/grid/LayoutPersister.ts:104,114-117`). On a grid redrawn from a synced `data.json` nothing is persisted until the next edit-mode switch (`holdDerivedPersist`, §3.2). |
+| Block settings and concurrent edits | The modal applies only the fields edited since opening. A conflict keeps the draft available for copying. |
 | Code comment "not the full layout — settings changes must survive" (`src/EditToolbar.ts:66`). | Per-block settings saved during the session are reverted (§17), and so is the column count. Only the other layout-level fields survive. |
 
 **README.md:**
@@ -1085,16 +1076,15 @@ These come from reading the code and were not reproduced at runtime.
 
 | ID | Risk | Evidence |
 |---|---|---|
-| C | **Fixed 2026-09-28.** A collapsed block used to be drawn at its full stored `h` after a reopen or a widen-back, because collapsing never writes `h: 1`. The render and `restoreCanonicalLayout` now take the view-mode height from `viewModeHeight`, one row for a collapsed block, and `LayoutPersister` no longer writes that one row back over `h` (§7). Still open: expanding requests no auto-height measurement, so an auto-height block keeps `_expandedH` rows until its next request (§11). A Clock, Greeting or Spacer stored collapsed is drawn expanded (`isCollapsible`, §10). | `src/grid/CollapseToggle.ts:33-38`; `src/GridLayout.ts:430-433`; `src/grid/ResponsiveColumns.ts:166`; `src/grid/LayoutPersister.ts:31-34` |
+| C | **Fixed.** Folded cards keep their stored height through pane changes. Resizing a folded fixed card updates both saved heights. Expanding an automatic card triggers a measurement. | `src/grid/CollapseToggle.ts:83-95`, `src/grid/LayoutPersister.ts:119-131` |
 | D | **Unguarded fit-zoom rAF.** The rAF does not check `editMode` or `destroyed`. Two toggles within one frame could zoom the view-mode grid. A destroy before the frame would re-install `grid.onRequestAddBlock` through `renderToolbar()`. | `src/EditToolbar.ts:78-82,228` |
 | E | **Fixed 2026-09-27.** The Discard snapshot used to be taken before `setEditMode(true)` flushed a pending view-mode `sync` persist, so Discard also reverted that write. It is now taken after the switch. A view-mode `updateBlockConfig` that lands after the switch is applied to the snapshot as well (M52). | `src/EditToolbar.ts:64,70-71`; `src/GridLayout.ts:223-226`; `src/main.ts:627` |
 | F | **Closing the tab mid-edit** skips both Done and Discard: no exit repack, and the snapshot is lost. The other views reload. `reload()` ends the session as Done instead (§2, §17). | `src/HomepageView.ts:67-71,105-109`; `src/EditToolbar.ts:275-282` |
 | H | **Two width sources.** The first read uses `viewEl.clientWidth`, which includes padding; the observer uses the content-box inline size. They differ by the element's horizontal padding, and near a breakpoint that can give different column counts. The plugin's own CSS sets no padding on `.homepage-view`, so this matters only if other CSS pads it. | `src/grid/ResponsiveColumns.ts:68,91`; `styles.css:6-47` |
-| I | **Inconsistent placeholder size label.** The first label shows the saved `instance.w×instance.h`. After any resize it shows the live node size, which is `h = 2` for auto-height placeholders. | `src/grid/BlockWrapper.ts:96`; `src/GridLayout.ts:662-671` |
+| I | **Inconsistent placeholder size label.** The first label shows the saved `instance.w×instance.h`. After any resize it shows the live node size, which is `h = 2` for automatic placeholders in compact layouts. | `src/grid/BlockWrapper.ts:96`; `src/GridLayout.ts:662-671` |
 | J | **Label inconsistencies.** The remove-confirm label falls back to `instance.type`, while the placeholder and the preview use the block's default title (`blockTitle()`, M104) and then `displayName`. `_titleLabel` is trimmed in `BaseBlock.renderHeader` but not in the placeholder or the preview. | `src/grid/EditHandleBar.ts:148-150`; `src/grid/BlockWrapper.ts:84-86`; `src/modals/BlockSettingsModal.ts:58,80`; `src/blocks/BaseBlock.ts:66-68` |
-| L | **Overlaps within a row group.** `packRows` does not separate items that share a `y` and overlap horizontally. A swap can produce such a pair, and GridStack's collision handling is left to resolve it. | `src/grid/packing.ts:70-87`; `src/grid/EditHandleBar.ts:243-251` |
+| L | **Overlaps in existing data.** Row grouping assumes items at the same `y` occupy distinct columns. GridStack still resolves overlaps in incoming data. Arrow swaps check column occupancy before saving. | `src/grid/packing.ts:70-87`, `src/grid/EditHandleBar.ts:205-230` |
 | M | **`setColumns` clamps `w` but not `x`.** A block can then extend past the last column until `initGridStack` clamps it for display, or `LayoutPersister` writes the clamped node position at the next persist. | `src/GridLayout.ts:315-318,438`; `src/grid/LayoutPersister.ts:84-86` |
-| O | **Dead code.** `LayoutPersister.isResponsive()` has no caller. | `src/grid/LayoutPersister.ts:137-139` |
 | P | **Focus restored by class name.** `captureViewState` and `renderToolbar` find the control to refocus by its first class (inside the same block for the grid). A control whose first class is shared by several elements of that block, or changes between renders, gets the focus on the first match or loses it. | `src/GridLayout.ts:186-194`; `src/EditToolbar.ts:151-154` |
 
 Fixed on 2026-10-10 and removed from this list: G (a grid narrowed at render dropped the auto-height measurements queued before the change, §8) and K (Add Block shared the factory's nested default arrays, §15). Fixed later the same day, with the review backlog: A, the animating class that stuck after a second render within 500 ms (M74: `teardown` removes it, §3.3); B, the zoom that every edit-mode re-render reset while the slider kept its value (M71: `GridLayout.zoom` is applied again, §3.8); and N, the hidden toolbar whose controls stayed in the Tab order (M30: `inert` outside edit mode, and the column picker ignores changes there, §15).
@@ -1105,12 +1095,12 @@ Fixed on 2026-10-10 and removed from this list: G (a grid narrowed at render dro
 
 | File | Covers |
 |---|---|
-| `tests/grid/GridLayout.render.test.ts` | Empty state and CTA (`:66-93`); wrapper DOM (`:95-138`); collapsed blocks after a reload (`:140-164`); edit placeholders (`:166-181`); `destroy` (`:183-195`); `buildLayoutUpdate` routing (`:197-215`); a block whose render throws (`:217-244`); AP-1, a pending view-mode persist on edit entry (`:246-268`); REG-1, Discard's `flushInFlight = false` (`:270-305`); `addBlock` while a block holds unsaved input (`:307-327`); the block limit (M8, `:329`); single-column edit mode (M25), scroll and focus kept across edit-mode re-renders (M27, M73), the zoom across re-renders and the fit zoom (M71, M72), zoomed drags (M26), GridStack's DOM sort kept off (M78), the grip as the only drag surface in edit mode, pop-out windows (M29), the one-shot animations (M74, M75), the skeleton cap (M77) and the header zone of a header-less block (M49) (`:351-578`); the rerender guard (M124, `:580`); the column-change and teardown flushes and the view-mode `dragstop` guard (M120, `:611`); a header-less block stored collapsed is drawn expanded (`:651-`). |
+| `tests/grid/GridLayout.render.test.ts` | Empty and populated grids, folded fixed and automatic cards, free placement during edit, resize and removal, unequal-width swaps, handles only on the editor, drag and resize persistence, Discard, scroll, focus, zoom, pop-outs, DOM order, loading, failures and teardown. |
 | `tests/grid/LayoutPersister.test.ts` | Collapsed blocks keep their stored `h` in view mode; a resize in edit mode is saved; an expanded fixed-height block still saves `h` (`:40-61`); a narrow pane saves heights but not its packed positions (M120, `:63-`). |
-| `tests/grid/AutoHeight.test.ts` | View mode stays static (M120): `staticGrid` holds when a measurement throws, and the blocks of a static grid are resized and moved by the real GridStack without `setStatic` ever being called. |
-| `tests/grid/domOrder.test.ts` | `orderChildren` moves nothing when the order is right, and only the element out of place otherwise; `disableGridStackDomSort` replaces `_sortDom`, and warns without adding a property when the grid has none (M78). |
+| `tests/grid/AutoHeight.test.ts` | Reads before writes, one batch and one persist request, transition cleanup on errors, and updates in static mode (M120). |
+| `tests/grid/domOrder.test.ts` | `orderChildren` moves nothing when the order is right, and only the element out of place otherwise. Both `moveBefore` and fallback paths are covered. `disableGridStackDomSort` replaces `_sortDom`, and warns without adding a property when the grid has none (M78). |
 | `tests/styles.test.ts` | Line 2 of `styles.css` is the `gridstack.min.css` of the installed gridstack. |
-| `tests/grid/ResponsiveColumns.test.ts` | Hidden tabs (width 0), collapsed blocks across a narrow and widen, animation restored after a column change, and the auto-height re-request after narrowing (`:77-`). |
+| `tests/grid/ResponsiveColumns.test.ts` | Hidden tabs, deterministic order and widths across breakpoints, compact layout on return, folded cards, animation and automatic remeasurement. |
 | `tests/grid/packing.test.ts` | `packRows` (both modes) and `repackEditLayout`. |
 | `tests/EditToolbar.test.ts` | The Add Block pick on desktop, on phones, with its own copy of nested defaults, and after `destroy()` (`:59-101`); Discard keeps a Static Text draft and restores the column count (`:103-159`); edit sessions across views: `canStart`, `ended` after Done, Discard and a tab closed mid-edit (`:161-213`); the `inert` hidden toolbar (M30, `:215`); focus kept across a redraw (M73, `:238`); Discard writes only the snapshot and Done keeps the edit and repacks, with a real grid (M119, `:252-`). |
 | `tests/modals/BlockSettingsModal.test.ts` | Clear accent and Clear gradient save nothing (M10); one changed gradient colour saves the shown gradient (M105); the Header tab and the preview of a block that draws no title (M104). |

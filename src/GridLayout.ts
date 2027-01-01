@@ -185,7 +185,7 @@ export class GridLayout {
     }
     const active = this.gridEl.doc.activeElement;
     let refocus: string | null = null;
-    if (active instanceof HTMLElement && active !== this.gridEl && this.gridEl.contains(active) && active.classList.length > 0) {
+    if (active && active !== this.gridEl && this.gridEl.contains(active) && active.classList.length > 0) {
       const id = active.closest('[gs-id]')?.getAttribute('gs-id');
       if (id) refocus = `[gs-id="${CSS.escape(id)}"] .${CSS.escape(active.classList[0])}`;
     }
@@ -235,7 +235,7 @@ export class GridLayout {
     if (flushInFlight && this.editMode && this.gridStack && this.phase === Phase.Ready) {
       this.tryPersist('edit-mode exit');
     }
-    if (!enabled && this.editMode && !skipRepack) {
+    if (!enabled && this.editMode && !skipRepack && this.plugin.layout.compactLayout) {
       // Repack y-positions: compact edit heights create y offsets that
       // would overlap blocks at full view-mode heights.
       const repacked = repackEditLayout(
@@ -252,9 +252,6 @@ export class GridLayout {
       // Force canonical columns so isResponsive is false and drag/resize
       // changes in edit mode are fully persisted (not treated as responsive).
       this.effectiveColumns = this.canonicalColumns;
-    }
-    if (this.gridStack) {
-      this.gridStack.setStatic(!enabled || this.inPopout());
     }
     if (entering && this.inPopout()) {
       new Notice('Dragging and resizing blocks don’t work in a pop-out window. Use the arrow buttons on each block to reorder them.');
@@ -284,8 +281,7 @@ export class GridLayout {
       this.wheelHold = null;
     }
     if (!on) return;
-    const view = this.gridEl.closest('.homepage-view');
-    const target = view instanceof HTMLElement ? view : this.gridEl;
+    const target = this.gridEl.closest<HTMLElement>('.homepage-view') ?? this.gridEl;
     const fn = (e: Event) => { e.preventDefault(); };
     target.addEventListener('wheel', fn, { passive: false });
     this.wheelHold = { target, fn };
@@ -437,18 +433,15 @@ export class GridLayout {
         y: instance.y,
         w: Math.min(instance.w, columns),
         maxW: columns,
-        h: (this.editMode && this.shouldAutoHeight(instance)) ? COMPACT_EDIT_H : renderH,
+        h: (this.editMode && this.plugin.layout.compactLayout && this.shouldAutoHeight(instance)) ? COMPACT_EDIT_H : renderH,
         // Do NOT pass sizeToContent here — GridStack calls resizeToContent() during
         // load() before we've added any DOM content, causing "firstElementChild is null".
         // We call resizeToContent() manually after building each block's DOM below.
       };
     });
 
-    // Repack y values so items are tightly stacked from the start.
-    // Edit mode: ALWAYS pack — compact heights (COMPACT_EDIT_H) make saved
-    // view-mode y positions incorrect, leaving large visual gaps.
-    // View mode: pack only when compactLayout is on to preserve intentional gaps.
-    if (this.editMode || this.plugin.layout.compactLayout) {
+    // Free placement keeps the saved gaps and heights in the editor too.
+    if (this.plugin.layout.compactLayout) {
       packRows(items, columns, this.plugin.activeLayoutPriority());
     }
 
@@ -518,17 +511,16 @@ export class GridLayout {
       this.updateCompactSizeLabels();
     });
 
-    const viewEl = this.gridEl.closest('.homepage-view');
-    this.responsiveColumns.setup(viewEl instanceof HTMLElement ? viewEl : null, columns);
+    this.responsiveColumns.setup(this.gridEl.closest<HTMLElement>('.homepage-view'), columns);
 
     // Scroll to newly added block
     if (this.lastAddedBlockId) {
       const targetId = this.lastAddedBlockId;
       this.lastAddedBlockId = null;
       const el = this.gridEl.querySelector(`[gs-id="${CSS.escape(targetId)}"]`);
-      if (el instanceof HTMLElement) {
-        const wrapper = el.querySelector('.homepage-block-wrapper');
-        if (wrapper instanceof HTMLElement) {
+      if (el) {
+        const wrapper = el.querySelector<HTMLElement>('.homepage-block-wrapper');
+        if (wrapper) {
           wrapper.addClass('block-just-added');
           // Once: left on, it replayed each time the tab was shown again (M75).
           wrapper.addEventListener('animationend', () => wrapper.removeClass('block-just-added'), { once: true });
@@ -557,8 +549,8 @@ export class GridLayout {
    * animation delay on the initial render only.
    */
   private mountBlock(instance: BlockInstance, i: number, isInitial: boolean): void {
-    const gsEl = this.gridEl.querySelector(`[gs-id="${CSS.escape(instance.id)}"]`);
-    if (!(gsEl instanceof HTMLElement)) return;
+    const gsEl = this.gridEl.querySelector<HTMLElement>(`[gs-id="${CSS.escape(instance.id)}"]`);
+    if (!gsEl) return;
 
     // ARIA: mark grid items as listitems to match parent role="list"
     gsEl.setAttribute('role', 'listitem');
@@ -569,15 +561,15 @@ export class GridLayout {
     }
 
     // Find the GridStack item content container and populate it via Obsidian DOM API
-    const gsContent = gsEl.querySelector('.grid-stack-item-content');
-    if (!(gsContent instanceof HTMLElement)) return;
+    const gsContent = gsEl.querySelector<HTMLElement>('.grid-stack-item-content');
+    if (!gsContent) return;
 
     const animDelayMs = isInitial ? ([0, 50, 100, 140, 170, 195, 215, 230][i] ?? 240) : undefined;
     const wrapper = buildBlockWrapper(gsContent, instance, animDelayMs);
 
-    const headerZone = wrapper.querySelector('.block-header-zone');
-    const contentEl = wrapper.querySelector('.block-content');
-    if (!(contentEl instanceof HTMLElement) || !(headerZone instanceof HTMLElement)) return;
+    const headerZone = wrapper.querySelector<HTMLElement>('.block-header-zone');
+    const contentEl = wrapper.querySelector<HTMLElement>('.block-content');
+    if (!contentEl || !headerZone) return;
 
     const factory = BlockRegistry.get(instance.type);
     if (!factory) return;
@@ -703,6 +695,11 @@ export class GridLayout {
     this.persister.persist();
   }
 
+  /** Apply the same geometry rules when a removal supplies its own block list. */
+  readGridPositions(blocks: BlockInstance[]): BlockInstance[] {
+    return this.persister.readGridPositions(blocks);
+  }
+
   /**
    * Best-effort synchronous persist for the flush sites that must not throw
    * (edit-exit, column change, teardown). A persist failure here would lose the
@@ -739,6 +736,8 @@ export class GridLayout {
 
   /** Repack all GridStack nodes so blocks shift up to fill vertical gaps. */
   repackGridNodes(): void {
+    // GridStack already pushes collisions down. In free placement any other gaps are intentional.
+    if (!this.plugin.layout.compactLayout) return;
     this.persister.repackGridNodes((items, columns, priority) =>
       packRows(items, columns, priority),
     );

@@ -48,10 +48,7 @@ export class EmbeddedNoteBlock extends BaseBlock {
       if (file.path === filePath) trigger();
     }));
 
-    return this.renderContent(el).catch(e => {
-      console.error('[Homepage Blocks] EmbeddedNoteBlock failed to render:', e);
-      this.renderErrorHint(el, 'Couldn’t render this note — check the console for details.');
-    });
+    return this.renderWithFallback(el, this.renderContent(el), 'Couldn’t render this note — check the console for details.');
   }
 
   private async renderContent(el: HTMLElement): Promise<void> {
@@ -103,6 +100,7 @@ export class EmbeddedNoteBlock extends BaseBlock {
       this.openLinksOnClick(contentEl, file.path);
       await MarkdownRenderer.render(this.app, content, contentEl, file.path, this);
     } catch (e) {
+      if (this.isStale(gen)) return;
       console.error('[Homepage Blocks] EmbeddedNoteBlock MarkdownRenderer failed:', e);
       contentEl.setText('Error rendering file.');
     }
